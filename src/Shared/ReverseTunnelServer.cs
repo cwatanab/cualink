@@ -1,0 +1,596 @@
+using System;
+using System.Diagnostics;
+using System.Globalization;
+using System.Net;
+using System.Net.Sockets;
+using System.Security.Cryptography.X509Certificates;
+using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
+
+namespace CuaLink.Shared
+{
+    public sealed class ReverseTunnelServer : IDisposable
+    {
+        private static readonly byte[] Http503NoClientBytes = BuildHttp503Bytes("CuaLink: target PC is not connected.\r\n");
+        private static readonly byte[] Http503MaxStreamsBytes = BuildHttp503Bytes("CuaLink: maximum concurrent streams reached.\r\n");
+
+        private readonly int _controlPort;
+        private readonly int _forwardPort;
+        private readonly byte[] _expectedTokenBytes;
+        private readonly X509Certificate2 _serverCertificate;
+        private readonly Action<string> _log;
+        private readonly Action<bool, string> _onConnectionChanged;
+        private readonly DebugActivityTracker _debug;
+        private readonly int _authTimeoutMs;
+        private readonly int _readIdleTimeoutMs;
+        private readonly int _maxConcurrentStreams;
+
+        private volatile TcpListener _controlListener;
+        private volatile TcpListener _forwardListener;
+        private volatile CancellationTokenSource _cts;
+        private int _started;
+        private int _disposed;
+
+        private readonly object _sessionLock = new object();
+        private readonly object _notifyLock = new object();
+        private TunnelSession _activeSession;
+        private string _activeSessionRemoteEp;
+        private IPAddress _activeSessionRemoteIp;
+        private int _pendingAuthCount;
+        private int _nextStreamId;
+
+        public int BoundControlPort => (_controlListener?.LocalEndpoint as IPEndPoint)?.Port ?? _controlPort;
+        public int BoundForwardPort => (_forwardListener?.LocalEndpoint as IPEndPoint)?.Port ?? _forwardPort;
+
+        public bool IsClientConnected
+        {
+            get
+            {
+                TunnelSession session;
+                lock (_sessionLock)
+                {
+                    session = _activeSession;
+                }
+                return session != null && session.IsReady && session.IsConnected;
+            }
+        }
+
+        public ReverseTunnelServer(
+            int controlPort,
+            int forwardPort,
+            string token,
+            X509Certificate2 serverCertificate,
+            Action<string> log,
+            Action<bool, string> onConnectionChanged,
+            int authTimeoutMs = TunnelProtocol.DefaultAuthTimeoutMs,
+            int readIdleTimeoutMs = TunnelProtocol.DefaultReadIdleTimeoutMs,
+            int maxConcurrentStreams = TunnelProtocol.MaxConcurrentStreams,
+            Action<string> debugLog = null)
+        {
+            if (controlPort < 0 || controlPort > 65535)
+                throw new ArgumentOutOfRangeException(nameof(controlPort), "Control port must be between 0 and 65535.");
+            if (forwardPort < 0 || forwardPort > 65535)
+                throw new ArgumentOutOfRangeException(nameof(forwardPort), "Forward port must be between 0 and 65535.");
+            if (string.IsNullOrEmpty(token))
+                throw new ArgumentException("Token must not be empty.", nameof(token));
+            var expectedTokenBytes = Encoding.UTF8.GetBytes(token);
+            if (expectedTokenBytes.Length > TunnelProtocol.MaxAuthPayloadBytes)
+            {
+                Array.Clear(expectedTokenBytes, 0, expectedTokenBytes.Length);
+                throw new ArgumentException("Token exceeds maximum length (" + TunnelProtocol.MaxAuthPayloadBytes + " UTF-8 bytes).", nameof(token));
+            }
+            if (serverCertificate == null)
+                throw new ArgumentNullException(nameof(serverCertificate), "TLS server certificate is required.");
+            if (authTimeoutMs <= 0)
+                throw new ArgumentOutOfRangeException(nameof(authTimeoutMs), "Auth timeout must be positive.");
+            if (readIdleTimeoutMs <= 0)
+                throw new ArgumentOutOfRangeException(nameof(readIdleTimeoutMs), "Read idle timeout must be positive.");
+            if (maxConcurrentStreams <= 0)
+                throw new ArgumentOutOfRangeException(nameof(maxConcurrentStreams), "Max concurrent streams must be positive.");
+
+            _controlPort = controlPort;
+            _forwardPort = forwardPort;
+            _expectedTokenBytes = expectedTokenBytes;
+            _serverCertificate = serverCertificate;
+            _log = log ?? (_ => { });
+            _onConnectionChanged = onConnectionChanged ?? ((_, __) => { });
+            _debug = new DebugActivityTracker(debugLog);
+            _authTimeoutMs = authTimeoutMs;
+            _readIdleTimeoutMs = readIdleTimeoutMs;
+            _maxConcurrentStreams = maxConcurrentStreams;
+        }
+
+        public void Start()
+        {
+            if (Volatile.Read(ref _disposed) != 0)
+                throw new ObjectDisposedException(nameof(ReverseTunnelServer));
+            if (Interlocked.CompareExchange(ref _started, 1, 0) != 0)
+                throw new InvalidOperationException("ReverseTunnelServer is already started.");
+
+            try
+            {
+                _cts = new CancellationTokenSource();
+
+                _controlListener = new TcpListener(IPAddress.Any, _controlPort);
+                _controlListener.Start();
+
+                _forwardListener = new TcpListener(IPAddress.Loopback, _forwardPort);
+                _forwardListener.Start();
+
+                _log("Listening :" + BoundControlPort + " -> 127.0.0.1:" + BoundForwardPort);
+
+                var ct = _cts.Token;
+                if (Volatile.Read(ref _disposed) != 0)
+                {
+                    Dispose();
+                    throw new ObjectDisposedException(nameof(ReverseTunnelServer));
+                }
+                _ = Task.Run(() => AcceptControlLoopAsync(ct));
+                _ = Task.Run(() => AcceptForwardLoopAsync(ct));
+            }
+            catch
+            {
+                Dispose();
+                throw;
+            }
+        }
+
+        private async Task AcceptControlLoopAsync(CancellationToken ct)
+        {
+            while (!ct.IsCancellationRequested)
+            {
+                TcpClient client = null;
+                try
+                {
+                    client = await _controlListener.AcceptTcpClientAsync().ConfigureAwait(false);
+                    TunnelProtocol.ConfigureSocket(client);
+                    var remoteIpEndPoint = client.Client.RemoteEndPoint as IPEndPoint;
+                    var remoteEp = remoteIpEndPoint?.ToString() ?? client.Client.RemoteEndPoint?.ToString() ?? "unknown";
+                    var remoteIp = NormalizeIpAddress(remoteIpEndPoint?.Address);
+                    if (Interlocked.Increment(ref _pendingAuthCount) > TunnelProtocol.MaxPendingAuthConnections)
+                    {
+                        Interlocked.Decrement(ref _pendingAuthCount);
+                        _log("[WARN] Rejected control connection (too many pending auth connections): " + remoteEp);
+                        TunnelProtocol.CloseQuietly(client);
+                        continue;
+                    }
+                    _ = Task.Run(() => HandleControlSessionAsync(client, remoteEp, remoteIp, ct));
+                }
+                catch (ObjectDisposedException)
+                {
+                    break;
+                }
+                catch (Exception) when (ct.IsCancellationRequested)
+                {
+                    TunnelProtocol.CloseQuietly(client);
+                    break;
+                }
+                catch (Exception ex)
+                {
+                    TunnelProtocol.CloseQuietly(client);
+                    _log("Control accept error: " + ex.Message);
+                }
+            }
+        }
+
+        private async Task HandleControlSessionAsync(TcpClient client, string remoteEp, IPAddress remoteIp, CancellationToken serverCt)
+        {
+            CancellationTokenSource sessionCts = null;
+            TunnelSession session = null;
+            bool pendingAuthHeld = true;
+            bool replacedConnectedSession = false;
+
+            try
+            {
+                sessionCts = TunnelProtocol.CreateLinkedCtsSafe(serverCt);
+                var sslStream = await TunnelTls.AuthenticateServerAsync(client, _serverCertificate, _authTimeoutMs, sessionCts.Token).ConfigureAwait(false);
+                session = new TunnelSession(client, sslStream, sessionCts, maxConcurrentStreams: _maxConcurrentStreams, halfCloseIdleTimeoutMs: 350, requireActivation: true);
+
+                var authFrame = await session.ReadFrameAsync(_authTimeoutMs, TunnelProtocol.MaxAuthPayloadBytes).ConfigureAwait(false);
+                bool authMatched = false;
+                if (authFrame.HasValue)
+                {
+                    try
+                    {
+                        authMatched = authFrame.Value.Type == TunnelFrameType.Auth &&
+                            TunnelProtocol.FixedTimeEquals(authFrame.Value.Payload, _expectedTokenBytes);
+                    }
+                    finally
+                    {
+                        if (authFrame.Value.Payload.Length > 0)
+                            Array.Clear(authFrame.Value.Payload, 0, authFrame.Value.Payload.Length);
+                    }
+                }
+                if (!authMatched)
+                {
+                    _log("Rejected connection due to authentication failure: " + remoteEp);
+                    if (authFrame.HasValue)
+                    {
+                        try
+                        {
+                            await session.WriteFrameAsync(TunnelFrameType.AuthFailed, 0, null, 0, 0, _authTimeoutMs).ConfigureAwait(false);
+                            await DrainRejectFrameAsync(client, session.ControlStream, sessionCts.Token).ConfigureAwait(false);
+                        }
+                        catch { }
+                    }
+                    return;
+                }
+
+                Interlocked.Decrement(ref _pendingAuthCount);
+                pendingAuthHeld = false;
+
+                if (!TryReserveSession(session, remoteEp, remoteIp, out string rejectReason, out replacedConnectedSession))
+                {
+                    if (!string.IsNullOrEmpty(rejectReason))
+                    {
+                        _log(rejectReason);
+                        try
+                        {
+                            await session.WriteFrameAsync(TunnelFrameType.Busy, 0, null, 0, 0, _authTimeoutMs).ConfigureAwait(false);
+                            await DrainRejectFrameAsync(client, session.ControlStream, sessionCts.Token).ConfigureAwait(false);
+                        }
+                        catch { }
+                    }
+                    return;
+                }
+
+                // Send AuthOk before exposing session to forward streams so Open frames can never overtake AuthOk.
+                await session.WriteFrameAsync(TunnelFrameType.AuthOk, 0, null, 0, 0, _authTimeoutMs).ConfigureAwait(false);
+                if (!TryMarkSessionReady(session))
+                    return;
+                _log("Client connected: " + remoteEp + " -> 127.0.0.1:" + BoundForwardPort);
+                NotifyConnectionStateIfCurrent(session, true, remoteEp);
+
+                while (!session.Token.IsCancellationRequested)
+                {
+                    var frame = await session.ReadFrameAsync(_readIdleTimeoutMs).ConfigureAwait(false);
+                    if (!frame.HasValue) break;
+
+                    if (session.TryHandleStreamFrame(frame.Value))
+                        continue;
+
+                    if (frame.Value.Type == TunnelFrameType.Ping)
+                    {
+                        _debug.Emit("[keepalive] PING");
+                        session.SendPongCoalesced();
+                    }
+                }
+            }
+            catch (OperationCanceledException)
+            {
+            }
+            catch (TimeoutException)
+            {
+                if (session == null || !session.Token.IsCancellationRequested)
+                    _log("Client read timeout (" + remoteEp + ")");
+            }
+            catch (Exception ex)
+            {
+                if (session == null || !session.Token.IsCancellationRequested)
+                    _log("Client disconnected (" + remoteEp + "): " + ex.Message);
+            }
+            finally
+            {
+                if (session != null)
+                {
+                    bool shouldNotifyDisconnect = session.IsReady || replacedConnectedSession;
+                    session.Abort();
+                    ClearActiveSessionIfMatches(session, shouldNotifyDisconnect);
+                }
+                else
+                {
+                    if (sessionCts != null) { try { sessionCts.Cancel(); } catch { } }
+                    TunnelProtocol.CloseQuietly(client);
+                }
+                if (pendingAuthHeld)
+                {
+                    Interlocked.Decrement(ref _pendingAuthCount);
+                }
+                if (sessionCts != null) { try { sessionCts.Dispose(); } catch { } }
+            }
+        }
+
+        private static async Task DrainRejectFrameAsync(TcpClient client, System.IO.Stream stream, CancellationToken ct)
+        {
+            try
+            {
+                var buf = new byte[1];
+                await TunnelProtocol.RunSocketIoWithTimeoutAsync(
+                    client,
+                    80,
+                    "Reject drain timed out",
+                    ct,
+                    async token => await stream.ReadAsync(buf, 0, 1, token).ConfigureAwait(false)).ConfigureAwait(false);
+            }
+            catch
+            {
+                // Expected when peer reads reject frame and closes, or 80ms timeout expires.
+            }
+        }
+
+        private static IPAddress NormalizeIpAddress(IPAddress address)
+        {
+            if (address == null) return null;
+            return address.IsIPv4MappedToIPv6 ? address.MapToIPv4() : address;
+        }
+
+        private bool TryReserveSession(
+            TunnelSession newSession,
+            string remoteEp,
+            IPAddress remoteIp,
+            out string rejectReason,
+            out bool replacedConnectedSession)
+        {
+            rejectReason = null;
+            replacedConnectedSession = false;
+            TunnelSession oldSession;
+            string oldRemoteEp;
+            lock (_sessionLock)
+            {
+                if (Volatile.Read(ref _disposed) != 0 || newSession.Token.IsCancellationRequested)
+                    return false;
+
+                oldSession = _activeSession;
+                oldRemoteEp = _activeSessionRemoteEp;
+
+                if (oldSession != null && oldSession.IsConnected &&
+                    _activeSessionRemoteIp != null && remoteIp != null &&
+                    !_activeSessionRemoteIp.Equals(remoteIp))
+                {
+                    rejectReason = "[WARN] Rejected duplicate client from " + remoteEp + " while active session from " + (oldRemoteEp ?? "unknown") + " is connected.";
+                    return false;
+                }
+
+                replacedConnectedSession = oldSession != null && oldSession.IsReady;
+                _activeSession = newSession;
+                _activeSessionRemoteEp = remoteEp;
+                _activeSessionRemoteIp = remoteIp;
+            }
+
+            if (oldSession != null)
+            {
+                _log("[WARN] Session replaced: " + (oldRemoteEp ?? "unknown") + " -> " + remoteEp);
+                oldSession.Abort();
+            }
+            return true;
+        }
+
+        private bool TryMarkSessionReady(TunnelSession session)
+        {
+            lock (_sessionLock)
+            {
+                if (Volatile.Read(ref _disposed) != 0 ||
+                    !ReferenceEquals(_activeSession, session) ||
+                    session.Token.IsCancellationRequested)
+                    return false;
+
+                session.MarkReady();
+                return true;
+            }
+        }
+
+        private void ClearActiveSessionIfMatches(TunnelSession session, bool notifyDisconnect)
+        {
+            bool cleared = false;
+            lock (_sessionLock)
+            {
+                if (ReferenceEquals(_activeSession, session))
+                {
+                    _activeSession = null;
+                    _activeSessionRemoteEp = null;
+                    _activeSessionRemoteIp = null;
+                    cleared = true;
+                }
+            }
+            if (cleared && notifyDisconnect)
+            {
+                _log("Client disconnected (waiting for reconnect)");
+                NotifyConnectionStateIfCurrent(null, false, "");
+            }
+        }
+
+        private void NotifyConnectionStateIfCurrent(TunnelSession expectedSession, bool connected, string remoteEp)
+        {
+            lock (_notifyLock)
+            {
+                bool stillMatches;
+                lock (_sessionLock)
+                {
+                    stillMatches = ReferenceEquals(_activeSession, expectedSession);
+                }
+                if (stillMatches)
+                {
+                    try { _onConnectionChanged(connected, remoteEp); } catch { }
+                }
+            }
+        }
+
+        private async Task AcceptForwardLoopAsync(CancellationToken ct)
+        {
+            while (!ct.IsCancellationRequested)
+            {
+                TcpClient localClient = null;
+                try
+                {
+                    localClient = await _forwardListener.AcceptTcpClientAsync().ConfigureAwait(false);
+                    localClient.NoDelay = true;
+                    _ = Task.Run(() => HandleForwardClientAsync(localClient, ct));
+                }
+                catch (ObjectDisposedException)
+                {
+                    break;
+                }
+                catch (Exception) when (ct.IsCancellationRequested)
+                {
+                    TunnelProtocol.CloseQuietly(localClient);
+                    break;
+                }
+                catch (Exception ex)
+                {
+                    TunnelProtocol.CloseQuietly(localClient);
+                    _log("MCP accept error: " + ex.Message);
+                }
+            }
+        }
+
+        private uint NextStreamId()
+        {
+            uint id;
+            do
+            {
+                id = unchecked((uint)Interlocked.Increment(ref _nextStreamId));
+            }
+            while (id == 0);
+            return id;
+        }
+
+        private async Task HandleForwardClientAsync(TcpClient localClient, CancellationToken serverCt)
+        {
+            TunnelSession session;
+            lock (_sessionLock)
+            {
+                session = _activeSession;
+            }
+
+            if (session == null || !session.IsReady || session.Token.IsCancellationRequested)
+            {
+                _debug.Emit("[stream#0] REJECTED reason=no_client");
+                await WriteHttp503AndCloseAsync(localClient, Http503NoClientBytes, serverCt).ConfigureAwait(false);
+                return;
+            }
+
+            uint streamId = NextStreamId();
+            McpStreamInspector inspector = null;
+            Stopwatch sw = null;
+            Action<byte[], int, int> onTunnelData = null;
+
+            if (_debug.IsEnabled)
+            {
+                sw = Stopwatch.StartNew();
+                inspector = _debug.CreateInspector(streamId);
+                onTunnelData = inspector.OnResponseBytes;
+            }
+
+            NetworkStream localStream;
+            try
+            {
+                localStream = localClient.GetStream();
+            }
+            catch
+            {
+                TunnelProtocol.CloseQuietly(localClient);
+                return;
+            }
+
+            if (!session.TryRegisterStream(streamId, localClient, out BoundedStreamWriter writer, onTunnelData: onTunnelData))
+            {
+                bool aborted = session.Token.IsCancellationRequested;
+                _debug.Emit("[stream#" + streamId.ToString(CultureInfo.InvariantCulture) + "] REJECTED reason=" + (aborted ? "session_aborted" : "max_streams"));
+                await WriteHttp503AndCloseAsync(localClient, aborted ? Http503NoClientBytes : Http503MaxStreamsBytes, serverCt).ConfigureAwait(false);
+                return;
+            }
+
+            if (_debug.IsEnabled)
+            {
+                long idleMs = _debug.GetIdleSinceLastActivityMs();
+                var openMsg = "[stream#" + streamId.ToString(CultureInfo.InvariantCulture) + "] OPEN";
+                if (idleMs >= 0)
+                    openMsg += " idle=" + idleMs.ToString(CultureInfo.InvariantCulture) + "ms";
+                _debug.Emit(openMsg);
+            }
+
+            string closeReason = null;
+            try
+            {
+                await session.WriteFrameAsync(TunnelFrameType.Open, streamId, null, 0, 0).ConfigureAwait(false);
+                Action<byte[], int, int> onLocalRead = inspector != null ? (Action<byte[], int, int>)inspector.OnRequestBytes : null;
+                await session.RelayLocalToTunnelAsync(streamId, localClient, writer, onLocalRead, localStream).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                closeReason = "relay_error(" + ex.GetType().Name + ")";
+            }
+            finally
+            {
+                await session.FinalizeLocalStreamAsync(streamId, writer, inspector, sw, closeReason).ConfigureAwait(false);
+            }
+        }
+
+        private static byte[] BuildHttp503Bytes(string body)
+        {
+            var bodyBytes = Encoding.UTF8.GetBytes(body);
+            var headers = Encoding.ASCII.GetBytes(
+                "HTTP/1.1 503 Service Unavailable\r\n" +
+                "Content-Type: text/plain; charset=utf-8\r\n" +
+                "Content-Length: " + bodyBytes.Length.ToString(CultureInfo.InvariantCulture) + "\r\n" +
+                "Connection: close\r\n\r\n");
+            var combined = new byte[headers.Length + bodyBytes.Length];
+            Buffer.BlockCopy(headers, 0, combined, 0, headers.Length);
+            Buffer.BlockCopy(bodyBytes, 0, combined, headers.Length, bodyBytes.Length);
+            return combined;
+        }
+
+        private static async Task WriteHttp503AndCloseAsync(TcpClient localClient, byte[] responseBytes, CancellationToken ct)
+        {
+            const int maxDrainBytes = 64 * 1024;
+            try
+            {
+                var stream = localClient.GetStream();
+                await TunnelProtocol.WriteWithTimeoutAsync(localClient, stream, responseBytes, 500, ct).ConfigureAwait(false);
+                // Wait briefly for the local peer to read the 503 response and close (or up to 250ms) before closing.
+                var drainBuf = new byte[1024];
+                int drained = 0;
+                using (var delayCts = TunnelProtocol.CreateLinkedCtsSafe(ct))
+                {
+                    var delayTask = Task.Delay(250, delayCts.Token);
+                    while (!ct.IsCancellationRequested && drained < maxDrainBytes)
+                    {
+                        var readTask = stream.ReadAsync(drainBuf, 0, drainBuf.Length);
+                        var done = await Task.WhenAny(readTask, delayTask).ConfigureAwait(false);
+                        if (done != readTask)
+                        {
+                            _ = readTask.ContinueWith(t => { var _ = t.Exception; }, TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously);
+                            break;
+                        }
+                        int n = await readTask.ConfigureAwait(false);
+                        if (n == 0) break;
+                        drained += n;
+                    }
+                    try { delayCts.Cancel(); } catch { }
+                }
+            }
+            catch
+            {
+                // Best effort
+            }
+            finally
+            {
+                TunnelProtocol.CloseGracefully(localClient);
+            }
+        }
+
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) != 0)
+                return;
+
+            var cts = _cts;
+            try { cts?.Cancel(); } catch { }
+            try { _controlListener?.Stop(); } catch { }
+            try { _forwardListener?.Stop(); } catch { }
+
+            TunnelSession oldSession;
+            lock (_sessionLock)
+            {
+                oldSession = _activeSession;
+                _activeSession = null;
+                _activeSessionRemoteEp = null;
+                _activeSessionRemoteIp = null;
+            }
+            oldSession?.Abort();
+            Array.Clear(_expectedTokenBytes, 0, _expectedTokenBytes.Length);
+            try { cts?.Dispose(); } catch { }
+        }
+    }
+}

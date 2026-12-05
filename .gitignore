@@ -1,0 +1,19 @@
+# Binaries (downloaded or built locally)
+*.exe
+*.dll
+*.pdb
+*.zip
+
+# .NET build artifacts
+src/**/bin/
+src/**/obj/
+.vs/
+
+# Local secrets and generated runtime configs
+*.local
+*.local.json
+mcp.json
+.agents/mcp_config.json
+cualink.ini
+*.pfx
+.cualink-runtime-*
