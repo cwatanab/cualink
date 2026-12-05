@@ -2,18 +2,18 @@
 
 ## 1. 概要・目的
 
-**CuaLink** は、操作元PCとリモート操作対象のWindows PCをネットワーク経由（LAN / DHCPスイッチ / LANケーブル直結など）で接続し、**対象PCのOS設定（IPアドレス・レジストリ・ファイアウォール・`portproxy`・Windowsサービス）を一切変更せずに**、操作元PCから `cua-driver`（MCP over HTTP）経由で対象PCのGUI操作を自動化するためのペア構成 Windows CLI アプリケーション（.NET Framework 4.8）です。
+CuaLink は操作元PCとリモート操作対象のWindows PCをネットワーク経由（LAN / DHCPスイッチ / LANケーブル直結など）で接続し、操作元PCから `cua-driver`（MCP over HTTP）経由で対象PCのGUI操作を自動化するペア構成の Windows CLI アプリケーション（.NET Framework 4.8）です。対象PCのOS設定（IPアドレス・レジストリ・ファイアウォール・`portproxy`・Windowsサービス）は一切変更しません。
 
 リモートGUI自動化・検証端末操作・一時的なサポート作業・PCキッティングなど、対象PCの環境を汚さずにリモート操作したい幅広い用途に利用できます。
 
-- **`CuaLinkHost.exe`**（操作元PC・待受サーバ CLI）
-- **`CuaLinkClient.exe`**（対象PC・ポータブルクライアント CLI）
+- `CuaLinkHost.exe`（操作元PC・待受サーバ CLI）
+- `CuaLinkClient.exe`（対象PC・ポータブルクライアント CLI）
 
 ### 設計方針
 
-- **ゼロインストール / 環境非汚染**: 対象PCへソフトウェアをインストールせず、任意のフォルダやUSBメモリ上に配置した実行ファイル（`CuaLinkClient.exe`, `cua-driver.exe`, `cualink.ini`）から直接起動します。`cua-driver` の設定・キャッシュ・ブラウザプロファイルは一時フォルダ `.cualink-runtime-<id>` に完全隔離され（テレメトリ・自動更新も無効化）、終了時に Windows Job Object（`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`）とコンソール終了フックにより自動クリーンアップされます。削除失敗時は残存パスを警告出力し、強制終了・電源断で残ったフォルダは次回起動時にロックファイル判定で自動削除します（対象PCで二度と起動しない場合は手動削除が必要）。
-- **内蔵逆接続トンネル（TLS 1.2 + 証明書ピン留め / 外部 `chisel.exe` 不要）**: 独自実装のTCP多重化逆接続トンネル（TLS 1.2 暗号化・Host 証明書 SHA-256 ピン留め・トンネル専用トークン認証・TCP ハーフクローズ対応・20秒 Keepalive・自動再接続）を内蔵しています。対象PCから操作元PCへの外向き通信（Outbound）のみで確立するため、対象PC側のWindowsファイアウォールに受信ルールを追加する必要がありません。
-- **High-IL 対話実行**: `CuaLinkClient.exe` は `requireAdministrator` マニフェストにより自動でUAC昇格し、`cua-driver.exe` を管理者権限（High-IL）で起動します。UAC昇格済みのアプリやインストーラ画面もUIPIに阻まれず操作できます（互換性設定等で昇格を回避して一般権限実行された場合のみ、起動ログに警告を出力します）。
+- ゼロインストール / 環境非汚染: 対象PCへソフトウェアをインストールせず、任意のフォルダやUSBメモリ上に配置した実行ファイル（`CuaLinkClient.exe`, `cua-driver.exe`, `cualink.ini`）から直接起動します。`cua-driver` の設定・キャッシュ・ブラウザプロファイルは一時フォルダ `.cualink-runtime-<id>` に完全に隔離され、テレメトリと自動更新も無効化されます。終了時は Windows Job Object（`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`）とコンソール終了フックにより自動クリーンアップされます。削除に失敗した場合は残存パスを警告として出力し、強制終了・電源断で残ったフォルダは次回起動時にロックファイルの判定で自動削除します。対象PCで二度と起動しない場合は手動で削除する必要があります。
+- 内蔵逆接続トンネル: 外部の `chisel.exe` は不要で、独自実装のTCP多重化逆接続トンネル（TLS 1.2 暗号化・Host 証明書 SHA-256 ピン留め・トンネル専用トークン認証・TCP ハーフクローズ対応・20秒 Keepalive・自動再接続）を内蔵しています。対象PCから操作元PCへの外向き通信（Outbound）のみで確立するため、対象PC側のWindowsファイアウォールに受信ルールを追加する必要がありません。
+- High-IL 対話実行: `CuaLinkClient.exe` は `requireAdministrator` マニフェストにより自動でUAC昇格し、`cua-driver.exe` を管理者権限（High-IL）で起動します。UAC昇格済みのアプリやインストーラ画面もUIPIに阻まれず操作できます。互換性設定等で昇格を回避して一般権限で実行された場合のみ、起動ログに警告を出力します。
 
 ---
 
@@ -43,11 +43,11 @@ flowchart TB
 
 | ステップ | 経路 | 通信内容・セキュリティ |
 |---|---|---|
-| **0. トンネル確立** | `CuaLinkClient` → `CuaLinkHost` (`:9000`) | 対象PCからの外向き TLS 1.2 接続、Host 証明書 SHA-256 ピン留め、`TunnelToken` 認証 |
-| **1. MCP 要求** | MCPクライアント → `CuaLinkHost` (`127.0.0.1:18080`) | `HTTP POST /mcp`（Bearer `Token` 認証） |
-| **2. トンネル転送** | `CuaLinkHost` → `CuaLinkClient` | 確立済み TLS トンネル経由で TCP ストリームを多重化転送 |
-| **3. ドライバ転送** | `CuaLinkClient` → `cua-driver.exe` (`127.0.0.1:8080`) | 隔離フォルダ（`.cualink-runtime-*`）で起動したローカルドライバへ転送 |
-| **4. GUI 操作** | `cua-driver.exe` → 対象PC デスクトップ | UIA 要素取得・`SendInput` 入力（High-IL 権限） |
+| 0. トンネル確立 | `CuaLinkClient` → `CuaLinkHost` (`:9000`) | 対象PCからの外向き TLS 1.2 接続、Host 証明書 SHA-256 ピン留め、`TunnelToken` 認証 |
+| 1. MCP 要求 | MCPクライアント → `CuaLinkHost` (`127.0.0.1:18080`) | `HTTP POST /mcp`（Bearer `Token` 認証） |
+| 2. トンネル転送 | `CuaLinkHost` → `CuaLinkClient` | 確立済み TLS トンネル経由で TCP ストリームを多重化転送 |
+| 3. ドライバ転送 | `CuaLinkClient` → `cua-driver.exe` (`127.0.0.1:8080`) | 隔離フォルダ（`.cualink-runtime-*`）で起動したローカルドライバへ転送 |
+| 4. GUI 操作 | `cua-driver.exe` → 対象PC デスクトップ | UIA 要素取得・`SendInput` 入力（High-IL 権限） |
 
 ---
 
@@ -116,15 +116,15 @@ cualink/
 
 ## 4. ビルド方法
 
-Windows 環境の .NET SDK（.NET Framework 4.8 参照アセンブリを自動復元）でビルドします。
+Windows 環境の .NET SDK でビルドします（.NET Framework 4.8 の参照アセンブリは自動で復元されます）。
 
 ```powershell
 dotnet build src/CuaLink.sln -c Release
 ```
 
-Release ビルド完了時、プロジェクトの MSBuild ターゲット（`DeployHostExe` / `DeployClientExe`）により `CuaLinkHost.exe` および `CuaLinkClient.exe` がリポジトリ直下へ自動配置されます。バージョン番号は `src/Directory.Build.props` で一元管理しています。
+Release ビルドの完了時に、プロジェクトの MSBuild ターゲット（`DeployHostExe` / `DeployClientExe`）により `CuaLinkHost.exe` および `CuaLinkClient.exe` がリポジトリ直下へ自動配置されます。バージョン番号は `src/Directory.Build.props` で一元管理しています。
 
-自動テストを実行する場合：
+自動テストを実行する場合は、次のコマンドを使います。
 
 ```powershell
 .\src\CuaLink.Tests\bin\Release\net48\CuaLink.Tests.exe
@@ -134,7 +134,7 @@ Release ビルド完了時、プロジェクトの MSBuild ターゲット（`De
 
 ## 5. 設定ファイル仕様（`cualink.ini`）
 
-`CuaLinkHost.exe` の初回起動時（または `CuaLinkHost.exe init` 実行時）に MCP 用・トンネル用の個別トークン（`cualink-` + 64桁16進数）と Host 専用 TLS 自己署名証明書（`cualink-host.pfx`）が自動生成され、`cualink.ini` へ保存されるとともに `.agents/mcp_config.json` の `cualink-client` エントリのみがマージ更新されます（他の MCP サーバー定義は保持されます）。
+`CuaLinkHost.exe` の初回起動時、または `CuaLinkHost.exe init` の実行時に、MCP 用・トンネル用の個別トークン（`cualink-` + 64桁16進数）と Host 専用 TLS 自己署名証明書（`cualink-host.pfx`）が自動生成され、`cualink.ini` へ保存されます。あわせて、`.agents/mcp_config.json` の `cualink-client` エントリのみがマージ更新され、他の MCP サーバー定義は保持されます。
 
 ```ini
 [CuaLink]
@@ -157,7 +157,7 @@ HostCertSha256=<64hex>
 | `TunnelToken` | `cualink-<64hex>` | 逆接続トンネル認証専用トークン（32文字以上必須・`Token` とは別値） |
 | `HostCertSha256` | `<64hex>` | Host TLS 証明書（`cualink-host.pfx`）の SHA-256 フィンガープリント（Client がピン留め検証） |
 
-> - 文字コードは UTF-8（BOMなし）で保存されます。読み込み時は `;` または `#` で始まるコメント行・空行を無視し、セクション名およびキー名の大文字・小文字を区別しません。
+> - 設定ファイルは UTF-8（BOMなし）で保存されます。読み込み時は `;` または `#` で始まるコメント行・空行を無視し、セクション名およびキー名の大文字・小文字を区別しません。
 > - Windows 10/11 は標準で mDNS（`.local`）に対応しているため、`HostAddress` に `<操作元PC名>.local` を指定すれば、DHCP環境でも直結リンクローカル（`169.254.x.x`）環境でもIPアドレスを都度調べずに接続できます。
 
 ---
@@ -172,8 +172,8 @@ HostCertSha256=<64hex>
 .\CuaLinkHost.exe fw add|remove|status     # Windows ファイアウォール受信ルール（cualink-host-<port>）を管理
 ```
 
-主なオプション:
-- `-c, --config <path>`: 設定ファイルパス（既定: 実行ファイル同フォルダの `cualink.ini`。`run` / `fw` で明示指定したファイルが存在しない場合はエラー終了）
+主なオプションは次のとおりです。
+- `-c, --config <path>`: 設定ファイルパス（既定: 実行ファイルと同じフォルダの `cualink.ini`。`run` / `fw` で明示的に指定したファイルが存在しない場合はエラー終了）
 - `--host <address>`: `HostAddress` を設定（`init` 時は保存、`run` 時は一時上書き）
 - `--tunnel-port <port>`: `TunnelPort` を設定（`init` 時は保存、`run` 時は一時上書き）
 - `--mcp-port <port>`: `McpForwardPort` を設定（`init` 時は保存、`run` 時は一時上書き）
@@ -182,7 +182,7 @@ HostCertSha256=<64hex>
 - `--port <port>`: `fw add` / `fw remove` / `fw status` の対象ポート指定
 - `--regen-token`: `init` 時に `Token`・`TunnelToken` を再生成
 - `--regen-cert`: `init` 時に Host TLS 証明書（`cualink-host.pfx`）と `HostCertSha256` を再生成
-- `-d, --debug`: デバッグモードを有効化（ミリ秒時刻＋トンネル転送イベント・MCP通信サマリをコンソール出力）
+- `-d, --debug`: デバッグモードを有効化（ミリ秒時刻とトンネル転送イベント・MCP通信サマリをコンソールに出力）
 - `-v, --version`: バージョン番号を表示（例: `CuaLink Host 0.2.0`）
 - `-h, --help`: ヘルプを表示
 
@@ -194,19 +194,19 @@ HostCertSha256=<64hex>
 .\CuaLinkClient.exe [options]              # cua-driver を隔離起動し操作元 Host へ逆接続
 ```
 
-主なオプション:
-- `-c, --config <path>`: 設定ファイルパス（既定: 実行ファイル同フォルダの `cualink.ini`）
+主なオプションは次のとおりです。
+- `-c, --config <path>`: 設定ファイルパス（既定: 実行ファイルと同じフォルダの `cualink.ini`）
 - `--host <address>`: 接続先 `HostAddress` を一時上書き
 - `--tunnel-port <port>`: 接続先 `TunnelPort` を一時上書き
 - `--driver-port <port>`: ローカル `LocalDriverPort` を一時上書き
 - `--token <token>`: MCP 用 `Token` を一時上書き
 - `--tunnel-token <token>`: トンネル用 `TunnelToken` を一時上書き
 - `--cert-sha256 <hex>`: ピン留めする `HostCertSha256` を一時上書き
-- `-d, --debug`: デバッグモードを有効化（ミリ秒時刻＋トンネル転送イベント・MCP通信サマリ・Keepalive RTTをコンソール出力）
+- `-d, --debug`: デバッグモードを有効化（ミリ秒時刻とトンネル転送イベント・MCP通信サマリ・Keepalive RTTをコンソールに出力）
 - `-v, --version`: バージョン番号を表示（例: `CuaLink Client 0.2.0`）
 - `-h, --help`: ヘルプを表示
 
-起動時のコンソールにはバージョン番号と読み込み設定が英語ログで表示されます（例: `[09:00:00] CuaLink Host v0.2.0 started (...)` / `[09:00:05] CuaLink Client v0.2.0 started (...)`）。
+起動時のコンソールにはバージョン番号と読み込んだ設定が英語ログで表示されます（例: `[09:00:00] CuaLink Host v0.2.0 started (...)` / `[09:00:05] CuaLink Client v0.2.0 started (...)`）。
 
 ---
 
@@ -214,21 +214,21 @@ HostCertSha256=<64hex>
 
 ### 初回セットアップ（操作元PC）
 
-1. **設定生成**: `.\CuaLinkHost.exe init` を実行し、`cualink.ini`、`cualink-host.pfx`、`.agents/mcp_config.json` を自動生成します（IPv4 固定にしたい場合は `--host 192.168.x.x` を指定するか、`cualink.ini` を直接編集します）。
-2. **FW 許可登録**: `.\CuaLinkHost.exe fw add` を実行し、Windows ファイアウォールへ受信許可ルール（ルール名: `cualink-host-<port>`、`Profile=Any`、`remoteip=localsubnet`、`program=<CuaLinkHost.exe>`）を追加します（UAC承認が1回発生します。削除は `.\CuaLinkHost.exe fw remove`、確認は `.\CuaLinkHost.exe fw status`）。
-3. **対象PCへ配布**: **`CuaLinkClient.exe`、`cua-driver.exe`（[trycua/cua Releases](https://github.com/trycua/cua/releases) 等から取得）、`cualink.ini`** の3ファイルを対象PC（または持込用USBメモリ）へコピーします（`cualink-host.pfx` は操作元PC専用のためコピーしません）。
+1. 設定生成: `.\CuaLinkHost.exe init` を実行し、`cualink.ini`、`cualink-host.pfx`、`.agents/mcp_config.json` を自動生成します。IPv4 固定にしたい場合は `--host 192.168.x.x` を指定するか、`cualink.ini` を直接編集します。
+2. FW 許可登録: `.\CuaLinkHost.exe fw add` を実行し、Windows ファイアウォールへ受信許可ルール（ルール名: `cualink-host-<port>`、`Profile=Any`、`remoteip=localsubnet`、`program=<CuaLinkHost.exe>`）を追加します。UAC承認が1回発生します。ルールの削除は `.\CuaLinkHost.exe fw remove`、確認は `.\CuaLinkHost.exe fw status` です。
+3. 対象PCへ配布: あらかじめ [trycua/cua Releases](https://github.com/trycua/cua/releases) 等から `cua-driver.exe` を取得し、`CuaLinkClient.exe`・`cua-driver.exe`・`cualink.ini` の3ファイルを対象PC（または持込用USBメモリ）へコピーします。`cualink-host.pfx` は操作元PC専用のためコピーしません。
 
 ### 標準運用フロー
 
-1. **Host 起動**: 操作元PCで `.\CuaLinkHost.exe` を起動します（`Listening :9000 -> 127.0.0.1:18080`）。
-2. **ネットワーク接続**: 操作元PCと対象PCを同一LAN（またはDHCPスイッチ / LANケーブル直結）で接続します。
-3. **Client 起動**: 対象PCで `CuaLinkClient.exe` を起動してUAC確認を承認します。
+1. Host 起動: 操作元PCで `.\CuaLinkHost.exe` を起動します（`Listening :9000 -> 127.0.0.1:18080`）。
+2. ネットワーク接続: 操作元PCと対象PCを同一LAN（またはDHCPスイッチ / LANケーブル直結）で接続します。
+3. Client 起動: 対象PCで `CuaLinkClient.exe` を起動してUAC確認を承認します。
    - `cua-driver.exe` が隔離フォルダ `.cualink-runtime-*` で起動し、操作元PCへ自動で逆接続します。
-   - 接続確立すると双方のコンソールに `Status: Connected` が表示されます（DHCPなしの直結時はリンクローカル割当のため10〜30秒待機後に自動接続します）。
-4. **リモート操作実行**: 操作元PCのAIエージェント / MCPクライアントから `http://127.0.0.1:18080/mcp` 経由でGUI操作を実行します（必要に応じて第8節のコマンドで疎通確認できます）。
+   - 接続が確立すると双方のコンソールに `Status: Connected` が表示されます。DHCPなしの直結時はリンクローカル割当のため10〜30秒待機した後に自動接続します。
+4. リモート操作実行: 操作元PCのAIエージェント / MCPクライアントから `http://127.0.0.1:18080/mcp` 経由でGUI操作を実行します。必要に応じて第8節のコマンドで疎通確認できます。
    - 基本操作ループ: `list_windows` / `launch_app` → `get_window_state` → `run_steps` → `verify_state`
    - 完了時は `end_session` を呼び出します。
-5. **終了**: 対象PCの `CuaLinkClient` で `Ctrl+C`（またはコンソールウィンドウを閉じる）すると、`cua-driver.exe` と `.cualink-runtime-*` が自動終了・削除されます。
+5. 終了: 対象PCの `CuaLinkClient` で `Ctrl+C` を押すかコンソールウィンドウを閉じると、`cua-driver.exe` と `.cualink-runtime-*` が自動で終了・削除されます。
 
 ---
 
@@ -249,7 +249,7 @@ HostCertSha256=<64hex>
 }
 ```
 
-PowerShell から手動で MCP `initialize` を確認する場合：
+PowerShell から手動で MCP `initialize` を確認する場合は、次のコマンドを実行します。
 
 ```powershell
 $cfg = (Get-Content .\cualink.ini | Where-Object { $_ -match '=' -and $_ -notmatch '^\s*[#;]' }) -join "`n" | ConvertFrom-StringData
@@ -264,7 +264,7 @@ Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:$($cfg.McpForwardPort)/mcp
 
 ### デバッグモード（`-d` / `--debug`）
 
-障害調査や遅延ボトルネック（AI 思考待ち vs トンネル転送 vs `cua-driver` 処理）の切り分け時は、Host / Client を `--debug` 付きで起動します（コンソール出力のみ・ログファイル非生成、`Authorization` ヘッダーと機密キーは伏せ字、GUI 入力文字列などの一般文字列引数は文字数 `<str:N>` のみ表示し本文は出力しません）。
+障害調査や遅延ボトルネック（AI 思考待ち vs トンネル転送 vs `cua-driver` 処理）を切り分けるときは、Host / Client を `--debug` 付きで起動します。デバッグ出力はコンソールのみで、ログファイルは生成されません。また、`Authorization` ヘッダーと機密キーは伏せ字になり、GUI 入力文字列などの一般文字列引数は文字数 `<str:N>` のみ表示し、本文は出力しません。
 
 ```text
 [12:05:01.120] [DEBUG] [stream#3] OPEN idle=4210ms
@@ -279,12 +279,12 @@ Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:$($cfg.McpForwardPort)/mcp
 
 | 事象 | 原因 / 制約 | 対策 |
 | :--- | :--- | :--- |
-| **直結直後にすぐ接続されない** | DHCPが存在しない場合、リンクローカル（`169.254.x.x`）割当に10〜30秒かかります | `CuaLinkClient` が2.5秒間隔で自動リトライするため、そのまま待機します |
-| **`.local` で名前解決できない** | グループポリシー等でmDNSが無効化されている場合があります | `cualink.ini` の `HostAddress` に操作元PCの IPv4 アドレス（`ipconfig` で確認した DHCP IP または `169.254.x.x`）を設定するか、`--host <IP>` を指定して起動します |
-| **`Authentication error` / `TLS verification error` で終了する** | `TunnelToken` または `HostCertSha256` が一致していません（または別IPのClientが既に接続中） | 操作元PCの `cualink.ini` を対象PCへ再コピーします（v0.1.0 からの移行時は Host で `init` を再実行し、Host / Client 双方を v0.2.0 へ更新してください） |
-| **ポート変更・exe 移動後に接続できない** | 変更前のポートまたは旧 exe パスのみ FW 許可されている可能性があります | `.\CuaLinkHost.exe fw add` を再実行してルール（`cualink-host-<port>`）を更新します |
-| **書き込み保護USB等で実行した場合** | `cualink.ini` があるフォルダに一時フォルダを作成できません | `CuaLinkClient` は自動的に `%TEMP%` へ `.cualink-runtime-*` をフォールバック作成します |
-| **UAC暗転画面が操作できない** | Windowsのセキュアデスクトップ上の UAC 確認画面そのものは High-IL でも操作できません | 昇格済みアプリ・インストーラ画面は High-IL 起動で操作可能です。UAC 確認画面そのものは人が承認してください（やむを得ない場合のみ一時的にレジストリ `PromptOnSecureDesktop=0` を使用し作業後に `1` へ戻します。これはOS設定変更を伴います） |
-| **OS再起動を挟む作業** | 再起動で対象PC上のプロセスが終了します | 再起動後に再度 `CuaLinkClient.exe` を起動します |
-| **画面ロック / スリープで操作停止** | ロック状態ではUIA取得・入力が停止します | リモート操作中は画面ロックおよびスリープに移行しない電源設定にします |
-| **複数台の同時並列操作** | 同一の `McpForwardPort`（`18080`）と `TunnelPort`（`9000`）は競合します | 対象PCごとにフォルダを分け、`TunnelPort` / `McpForwardPort` を変えて並列起動します（同一フォルダで `-c` のみ分けると `.agents/mcp_config.json` が上書きされます） |
+| 直結直後にすぐ接続されない | DHCPが存在しない場合、リンクローカル（`169.254.x.x`）の割当に10〜30秒かかります | `CuaLinkClient` が2.5秒間隔で自動リトライするため、そのまま待機します |
+| `.local` で名前解決できない | グループポリシー等でmDNSが無効化されている場合があります | `cualink.ini` の `HostAddress` に操作元PCの IPv4 アドレス（`ipconfig` で確認した DHCP IP または `169.254.x.x`）を設定するか、`--host <IP>` を指定して起動します |
+| `Authentication error` / `TLS verification error` で終了する | `TunnelToken` または `HostCertSha256` が一致していないか、別IPのClientが既に接続中です | 操作元PCの `cualink.ini` を対象PCへ再コピーします。v0.1.0 からの移行時は Host で `init` を再実行し、Host / Client 双方を v0.2.0 へ更新してください |
+| ポート変更・exe 移動後に接続できない | 変更前のポートまたは旧 exe パスのみ FW 許可されている可能性があります | `.\CuaLinkHost.exe fw add` を再実行してルール（`cualink-host-<port>`）を更新します |
+| 書き込み保護USB等で実行した場合 | `cualink.ini` があるフォルダに一時フォルダを作成できません | `CuaLinkClient` は自動的に `%TEMP%` へフォールバックして `.cualink-runtime-*` を作成します |
+| UAC暗転画面が操作できない | Windowsのセキュアデスクトップ上の UAC 確認画面そのものは High-IL でも操作できません | 昇格済みアプリ・インストーラ画面は High-IL 起動で操作できます。UAC 確認画面そのものは人が承認してください。やむを得ない場合のみ一時的にレジストリ `PromptOnSecureDesktop=0` を使用し、作業後に `1` へ戻します。この操作はOS設定の変更を伴います |
+| OS再起動を挟む作業 | 再起動で対象PC上のプロセスが終了します | 再起動後に再度 `CuaLinkClient.exe` を起動します |
+| 画面ロック / スリープで操作停止 | ロック状態ではUIA取得・入力が停止します | リモート操作中は画面ロックおよびスリープに移行しない電源設定にします |
+| 複数台の同時並列操作 | 同一の `McpForwardPort`（`18080`）と `TunnelPort`（`9000`）は競合します | 対象PCごとにフォルダを分け、`TunnelPort` / `McpForwardPort` を変えて並列起動します。同一フォルダで `-c` のみ分けると `.agents/mcp_config.json` が上書きされます |
