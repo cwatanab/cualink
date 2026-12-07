@@ -850,7 +850,7 @@ namespace CuaLink.Shared
 
         private bool HandleCtrl(uint ctrlType)
         {
-        Volatile.Write(ref _lastCtrlType, (int)ctrlType);
+            Volatile.Write(ref _lastCtrlType, (int)ctrlType);
             if (Interlocked.Exchange(ref _triggered, 1) == 0)
             {
                 try { _onShutdown(); } catch { }

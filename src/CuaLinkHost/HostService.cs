@@ -272,6 +272,7 @@ namespace CuaLinkHost
         {
             string portText = port.ToString(CultureInfo.InvariantCulture);
             string ruleName = GetFirewallRuleName(port);
+            ValidateFirewallRuleName(ruleName);
             string netshExe = "\"" + Path.Combine(systemDirectory, "netsh.exe") + "\"";
 
             string programClause = "";
@@ -288,6 +289,12 @@ namespace CuaLinkHost
                 netshExe + " advfirewall firewall add rule name=\"" + ruleName +
                 "\" dir=in action=allow protocol=TCP localport=" + portText +
                 " profile=any remoteip=localsubnet" + programClause + "\"";
+        }
+
+        internal static void ValidateFirewallRuleName(string ruleName)
+        {
+            if (string.IsNullOrWhiteSpace(ruleName) || HasUnsupportedShellChar(ruleName))
+                throw new ArgumentException("Firewall rule name contains unsupported shell characters.", nameof(ruleName));
         }
 
         private static bool HasUnsupportedShellChar(string value)
@@ -311,6 +318,10 @@ namespace CuaLinkHost
 
             string portText = port.ToString(CultureInfo.InvariantCulture);
             string ruleName = GetFirewallRuleName(port);
+            if (deletePortRule)
+                ValidateFirewallRuleName(ruleName);
+            if (deleteLegacyRule)
+                ValidateFirewallRuleName(LegacyFirewallRuleName);
             string netshExe = "\"" + Path.Combine(systemDirectory, "netsh.exe") + "\"";
 
             var parts = new System.Collections.Generic.List<string>(2);

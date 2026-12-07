@@ -37,7 +37,6 @@ namespace CuaLink.Shared
         private readonly object _notifyLock = new object();
         private TunnelSession _activeSession;
         private string _activeSessionRemoteEp;
-        private IPAddress _activeSessionRemoteIp;
         private int _pendingAuthCount;
         private int _nextStreamId;
 
@@ -267,7 +266,7 @@ namespace CuaLink.Shared
                 pendingAuthHeld = false;
                 bootstrap?.DisableAfterTunnelAuth();
 
-                if (!TryReserveSession(session, remoteEp, remoteIp, out string rejectReason, out replacedConnectedSession))
+                if (!TryReserveSession(session, remoteEp, out string rejectReason, out replacedConnectedSession))
                 {
                     if (!string.IsNullOrEmpty(rejectReason))
                     {
@@ -402,7 +401,6 @@ namespace CuaLink.Shared
         private bool TryReserveSession(
             TunnelSession newSession,
             string remoteEp,
-            IPAddress remoteIp,
             out string rejectReason,
             out bool replacedConnectedSession)
         {
@@ -418,9 +416,7 @@ namespace CuaLink.Shared
                 oldSession = _activeSession;
                 oldRemoteEp = _activeSessionRemoteEp;
 
-                if (oldSession != null && oldSession.IsConnected &&
-                    _activeSessionRemoteIp != null && remoteIp != null &&
-                    !_activeSessionRemoteIp.Equals(remoteIp))
+                if (oldSession != null && oldSession.IsConnected)
                 {
                     rejectReason = "[WARN] Rejected duplicate client from " + remoteEp + " while active session from " + (oldRemoteEp ?? "unknown") + " is connected.";
                     return false;
@@ -429,7 +425,6 @@ namespace CuaLink.Shared
                 replacedConnectedSession = oldSession != null && oldSession.IsReady;
                 _activeSession = newSession;
                 _activeSessionRemoteEp = remoteEp;
-                _activeSessionRemoteIp = remoteIp;
             }
 
             if (oldSession != null)
@@ -463,7 +458,6 @@ namespace CuaLink.Shared
                 {
                     _activeSession = null;
                     _activeSessionRemoteEp = null;
-                    _activeSessionRemoteIp = null;
                     cleared = true;
                 }
             }
@@ -670,7 +664,6 @@ namespace CuaLink.Shared
                 oldSession = _activeSession;
                 _activeSession = null;
                 _activeSessionRemoteEp = null;
-                _activeSessionRemoteIp = null;
             }
             oldSession?.Abort();
             Array.Clear(_expectedTokenBytes, 0, _expectedTokenBytes.Length);

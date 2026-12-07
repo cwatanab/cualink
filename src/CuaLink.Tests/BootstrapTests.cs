@@ -41,6 +41,7 @@ namespace CuaLink.Tests
             yield return TestCase.Async("Bootstrap_EphemeralClient_PortInUse_SelfDeletes", Bootstrap_EphemeralClient_PortInUse_SelfDeletes);
             yield return TestCase.Async("Bootstrap_Stage1Script_PowerShell_DownloadsVerifiesExtracts", Bootstrap_Stage1Script_PowerShell_DownloadsVerifiesExtracts);
             yield return TestCase.Async("Bootstrap_Stage1Script_PowerShell_RollsBackOnLaunchFailure", Bootstrap_Stage1Script_PowerShell_RollsBackOnLaunchFailure);
+            yield return TestCase.Async("Bootstrap_Stage1Script_PowerShell_RejectsZipTraversalEntry", Bootstrap_Stage1Script_PowerShell_RejectsZipTraversalEntry);
         }
 
         // ---------- helpers ----------
@@ -933,6 +934,58 @@ namespace CuaLink.Tests
                         TestUtil.Assert(out2.Contains("Error"), "Pin mismatch should show an error. Output:\n" + out2);
                         TestUtil.Assert(Directory.GetDirectories(temp, "cualink-boot-*").Length == 0, "Folder should be rolled back after pin mismatch");
                     }
+                }
+            }
+            finally
+            {
+                CuaLinkUtil.TryDeleteDirectoryForcefully(temp, out _);
+            }
+        }
+
+        private static async Task Bootstrap_Stage1Script_PowerShell_RejectsZipTraversalEntry()
+        {
+            var temp = TestUtil.CreateTempDir();
+            try
+            {
+                byte[] evilZip;
+                using (var ms = new MemoryStream())
+                {
+                    using (var za = new ZipArchive(ms, ZipArchiveMode.Create, leaveOpen: true))
+                    {
+                        foreach (var name in BootstrapService.BundleFileNames)
+                        {
+                            var entry = za.CreateEntry(name);
+                            using (var sw = new StreamWriter(entry.Open(), Encoding.ASCII))
+                                sw.Write("dummy-" + name);
+                        }
+                        var escapeEntry = za.CreateEntry(@"..\escape.txt");
+                        using (var sw = new StreamWriter(escapeEntry.Open(), Encoding.ASCII))
+                            sw.Write("escaped");
+                    }
+                    evilZip = ms.ToArray();
+                }
+
+                int port = GetFreePort();
+                var cfg = new CuaLinkConfig
+                {
+                    HostAddress = "127.0.0.1",
+                    TunnelPort = port,
+                    Token = CuaLinkUtil.GenerateToken(),
+                    TunnelToken = CuaLinkUtil.GenerateToken(),
+                    HostCertSha256 = TestUtil.TestCertSha256
+                };
+                var svc = new BootstrapService("123456", evilZip, cfg.Serialize(), TestUtil.TestCertSha256, port, null);
+                var launchMarker = Path.Combine(temp, "launched-marker.txt");
+                svc.LaunchCommandOverride = "[IO.File]::WriteAllText('" + launchMarker.Replace("'", "''") + "','launched')";
+
+                using (var server = new ReverseTunnelServer(port, 0, cfg.TunnelToken, TestUtil.TestCert, null, null, bootstrap: svc))
+                {
+                    server.Start();
+                    var output = await RunStage1Async(port, svc.Pin, temp);
+                    TestUtil.Assert(output.Contains("Unexpected bundle entry"), "Traversal entry should be rejected. Output:\n" + output);
+                    TestUtil.Assert(!File.Exists(Path.Combine(temp, "escape.txt")), "Traversal entry must not write outside the boot directory");
+                    TestUtil.Assert(!File.Exists(launchMarker), "Client must not launch after rejected bundle");
+                    TestUtil.Assert(Directory.GetDirectories(temp, "cualink-boot-*").Length == 0, "Boot directory should be rolled back on rejection");
                 }
             }
             finally

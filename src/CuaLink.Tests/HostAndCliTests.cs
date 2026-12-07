@@ -523,6 +523,18 @@ namespace CuaLink.Tests
             TestUtil.AssertThrows<ArgumentException>(
                 () => HostService.BuildDeleteRuleCmdArguments(9000, false, false, @"C:\Windows\System32"),
                 "Delete with both targets false must throw");
+            TestUtil.AssertThrows<ArgumentException>(
+                () => HostService.ValidateFirewallRuleName("cualink-host-9000&calc"),
+                "Rule name with shell metacharacter must be rejected");
+            TestUtil.AssertThrows<ArgumentException>(
+                () => HostService.ValidateFirewallRuleName("cualink-host-9000\"evil"),
+                "Rule name with quote must be rejected");
+            TestUtil.AssertThrows<ArgumentException>(
+                () => HostService.ValidateFirewallRuleName("cualink-host-9000\\"),
+                "Rule name with trailing backslash must be rejected");
+            TestUtil.AssertThrows<ArgumentException>(
+                () => HostService.ValidateFirewallRuleName(" "),
+                "Whitespace rule name must be rejected");
 
             string delBoth = HostService.BuildDeleteRuleCmdArguments(9000, true, true, @"C:\Windows\System32");
             TestUtil.Assert(delBoth.Contains(" && "), "Delete of multiple rules must chain with && so partial failures fail");

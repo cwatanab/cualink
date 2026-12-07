@@ -513,7 +513,9 @@ $ss.Dispose();$ss=$null;$tc.Close();$tc=$null
 $sh=[Security.Cryptography.SHA256]::Create();$zs=[IO.File]::OpenRead($zip)
 try{$hash=-join($sh.ComputeHash($zs)|ForEach-Object{$_.ToString('x2')})}finally{$zs.Dispose();$sh.Dispose()}
 if($hash -ne $bs){throw 'Bundle SHA-256 mismatch.'}
-[IO.Compression.ZipFile]::ExtractToDirectory($zip,$dir)
+$allow=@('CuaLinkClient.exe','cua-driver.exe','cua-driver-uia.exe')
+$za=[IO.Compression.ZipFile]::OpenRead($zip)
+try{foreach($e in $za.Entries){if($allow -notcontains $e.FullName){throw ('Unexpected bundle entry: '+$e.FullName)}};foreach($e in $za.Entries){[IO.Compression.ZipFileExtensions]::ExtractToFile($e,(Join-Path $dir $e.FullName),$false)}}finally{$za.Dispose()}
 Remove-Item -LiteralPath $zip -Force
 $exe=Join-Path $dir 'CuaLinkClient.exe'
 $al=@('--ephemeral','--host',$h,'--tunnel-port',[string]$port,'--cert-sha256',$fp,'--bootstrap-pin',$pin)

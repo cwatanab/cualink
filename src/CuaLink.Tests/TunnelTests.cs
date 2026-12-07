@@ -22,7 +22,7 @@ namespace CuaLink.Tests
             yield return TestCase.Async("Tunnel_AuthFailure_TriggersCallbackAndRejects", Tunnel_AuthFailure_TriggersCallbackAndRejects);
             yield return TestCase.Async("Tunnel_TlsWrongFingerprint_RejectsWithoutSendingToken", Tunnel_TlsWrongFingerprint_RejectsWithoutSendingToken);
             yield return TestCase.Async("Tunnel_TlsPlaintextClient_RejectedByServer", Tunnel_TlsPlaintextClient_RejectedByServer);
-            yield return TestCase.Async("Tunnel_ClientReconnect_ReplacesActiveSessionCleanly", Tunnel_ClientReconnect_ReplacesActiveSessionCleanly);
+            yield return TestCase.Async("Tunnel_SameIpDuplicateClient_RejectedUntilPreviousDisconnects", Tunnel_SameIpDuplicateClient_RejectedUntilPreviousDisconnects);
             yield return TestCase.Async("Tunnel_IdleTimeout_DetectsHalfOpenDeadPeer", Tunnel_IdleTimeout_DetectsHalfOpenDeadPeer);
             yield return TestCase.Async("Tunnel_AuthTimeout_DetectsSilentServer", Tunnel_AuthTimeout_DetectsSilentServer);
             yield return TestCase.Sync("Tunnel_StartFailure_ReleasesControlPort_AndDisposeIdempotent", Tunnel_StartFailure_ReleasesControlPort_AndDisposeIdempotent);
@@ -176,9 +176,10 @@ namespace CuaLink.Tests
             }
         }
 
-        private static async Task Tunnel_ClientReconnect_ReplacesActiveSessionCleanly()
+        private static async Task Tunnel_SameIpDuplicateClient_RejectedUntilPreviousDisconnects()
         {
             var token = CuaLinkUtil.GenerateToken();
+            var tokenBytes = Encoding.UTF8.GetBytes(token);
             using (var echo = new MockEchoServer())
             using (var server = new ReverseTunnelServer(0, 0, token, TestUtil.TestCert, null, null))
             {
@@ -191,15 +192,35 @@ namespace CuaLink.Tests
                     var p1 = Encoding.UTF8.GetBytes("from-client-1");
                     TestUtil.Assert(p1.SequenceEqual(await TestUtil.EchoRoundTripAsync(server.BoundForwardPort, p1)), "client1 echo");
 
-                    int c2Connected = 0;
-                    using (var client2 = new ReverseTunnelClient("127.0.0.1", server.BoundControlPort, echo.Port, token, TestUtil.TestCertSha256, null, c => { if (c) Volatile.Write(ref c2Connected, 1); }))
+                    // Same-IP second client must receive Busy and must NOT hijack the connected session.
+                    using (var duplicate = new TcpClient())
+                    using (var wl = new SemaphoreSlim(1, 1))
                     {
-                        client2.Start();
-                        await TestUtil.WaitUntilAsync(() => Volatile.Read(ref c2Connected) == 1 && server.IsClientConnected, 5000, "client2 takeover");
-
-                        var p2 = Encoding.UTF8.GetBytes("from-client-2");
-                        TestUtil.Assert(p2.SequenceEqual(await TestUtil.EchoRoundTripAsync(server.BoundForwardPort, p2)), "client2 echo");
+                        await duplicate.ConnectAsync(IPAddress.Loopback, server.BoundControlPort);
+                        using (var ssl = await TunnelTls.AuthenticateClientAsync(duplicate, "127.0.0.1", TestUtil.TestCertSha256, 2000, CancellationToken.None))
+                        {
+                            await TunnelProtocol.WriteFrameAsync(ssl, wl, TunnelFrameType.Auth, 0, tokenBytes, 0, tokenBytes.Length, CancellationToken.None);
+                            var resp = await TunnelProtocol.ReadFrameWithTimeoutAsync(duplicate, ssl, 2000, CancellationToken.None);
+                            TestUtil.Assert(resp.HasValue && resp.Value.Type == TunnelFrameType.Busy, "Expected Busy frame for same-IP duplicate client, got: " + (resp.HasValue ? resp.Value.Type.ToString() : "EOF"));
+                        }
                     }
+
+                    // Existing client1 session must remain healthy after same-IP duplicate rejection.
+                    var p1After = Encoding.UTF8.GetBytes("client1-still-connected");
+                    TestUtil.Assert(p1After.SequenceEqual(await TestUtil.EchoRoundTripAsync(server.BoundForwardPort, p1After)), "client1 echo after duplicate rejection");
+                }
+
+                // Once client1 disconnects, a new client from the same IP can connect cleanly.
+                await TestUtil.WaitUntilAsync(() => !server.IsClientConnected, 5000, "client1 disconnect");
+
+                int c2Connected = 0;
+                using (var client2 = new ReverseTunnelClient("127.0.0.1", server.BoundControlPort, echo.Port, token, TestUtil.TestCertSha256, null, c => { if (c) Volatile.Write(ref c2Connected, 1); }))
+                {
+                    client2.Start();
+                    await TestUtil.WaitUntilAsync(() => Volatile.Read(ref c2Connected) == 1 && server.IsClientConnected, 5000, "client2 reconnect");
+
+                    var p2 = Encoding.UTF8.GetBytes("from-client-2");
+                    TestUtil.Assert(p2.SequenceEqual(await TestUtil.EchoRoundTripAsync(server.BoundForwardPort, p2)), "client2 echo");
                 }
             }
         }
