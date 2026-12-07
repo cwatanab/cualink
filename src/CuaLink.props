@@ -1,0 +1,55 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Project ToolsVersion="4.0" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <!--
+    Shared settings for all CuaLink projects.
+    Builds with the MSBuild 4.8 that ships with Windows
+    (C:\Windows\Microsoft.NET\Framework64\v4.0.30319\MSBuild.exe).
+    Run tools\restore-tools.ps1 once (or build.cmd) to fetch the Roslyn compiler
+    and the .NET Framework 4.8 reference assemblies into tools\packages.
+  -->
+  <PropertyGroup>
+    <Version>0.2.0</Version>
+    <Product>CuaLink</Product>
+
+    <Configuration Condition="'$(Configuration)' == ''">Debug</Configuration>
+    <Platform Condition="'$(Platform)' == ''">AnyCPU</Platform>
+    <TargetFrameworkVersion>v4.8</TargetFrameworkVersion>
+    <FileAlignment>512</FileAlignment>
+    <LangVersion>7.3</LangVersion>
+    <WarningLevel>4</WarningLevel>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <Prefer32Bit>false</Prefer32Bit>
+    <AutoGenerateBindingRedirects>false</AutoGenerateBindingRedirects>
+    <ErrorReport>prompt</ErrorReport>
+    <OutputPath>bin\$(Configuration)\</OutputPath>
+
+    <CuaLinkToolsDir>$(MSBuildThisFileDirectory)..\tools\</CuaLinkToolsDir>
+    <CuaLinkPackagesDir>$(CuaLinkToolsDir)packages\</CuaLinkPackagesDir>
+    <CuaLinkRoslynDir>$(CuaLinkPackagesDir)microsoft.net.compilers.toolset\tasks\net472\</CuaLinkRoslynDir>
+    <CuaLinkRefAsmRoot>$(CuaLinkPackagesDir)microsoft.netframework.referenceassemblies.net48\build\</CuaLinkRefAsmRoot>
+  </PropertyGroup>
+
+  <!-- Use the downloaded Roslyn csc.exe (C# 7.3) instead of the C# 5 compiler bundled with Windows. -->
+  <PropertyGroup Condition="Exists('$(CuaLinkRoslynDir)csc.exe')">
+    <CscToolPath>$(CuaLinkRoslynDir)</CscToolPath>
+    <CscToolExe>csc.exe</CscToolExe>
+  </PropertyGroup>
+
+  <!-- Compile against the .NET Framework 4.8 reference assemblies (no targeting pack install needed). -->
+  <PropertyGroup Condition="Exists('$(CuaLinkRefAsmRoot).NETFramework\v4.8\mscorlib.dll')">
+    <TargetFrameworkRootPath>$(CuaLinkRefAsmRoot)</TargetFrameworkRootPath>
+    <FrameworkPathOverride>$(CuaLinkRefAsmRoot).NETFramework\v4.8</FrameworkPathOverride>
+  </PropertyGroup>
+
+  <PropertyGroup Condition="'$(Configuration)' == 'Debug'">
+    <DebugSymbols>true</DebugSymbols>
+    <DebugType>full</DebugType>
+    <Optimize>false</Optimize>
+    <DefineConstants>DEBUG;TRACE</DefineConstants>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(Configuration)' == 'Release'">
+    <DebugType>pdbonly</DebugType>
+    <Optimize>true</Optimize>
+    <DefineConstants>TRACE</DefineConstants>
+  </PropertyGroup>
+</Project>

@@ -74,8 +74,13 @@ cualink/
 │   ├── mcp_config.json       # MCPクライアント設定（Host起動時マージ更新・Git除外）
 │   └── skills/cualink/SKILL.md
 ├── README.md                 # 本ドキュメント
+├── build.cmd                 # 標準 MSBuild 4.8 によるビルドスクリプト
+├── tools/
+│   ├── restore-tools.ps1     # Roslyn / .NET 4.8 参照アセンブリ取得スクリプト
+│   └── packages/             # 取得したビルドツール（Git除外）
 └── src/
-    ├── Directory.Build.props # 共通バージョン定義（0.2.0）
+    ├── CuaLink.props         # 共通バージョン定義（0.2.0）・コンパイラ設定
+    ├── CuaLink.targets       # ツール存在チェック・AssemblyInfo 生成
     ├── CuaLink.sln
     ├── CuaLinkHost/          # 操作元PC CLI（待受・設定生成・FW登録）
     │   ├── CuaLinkHost.csproj
@@ -123,18 +128,30 @@ cualink/
 
 ## 4. ビルド方法
 
-Windows 環境の .NET SDK でビルドします（.NET Framework 4.8 の参照アセンブリは自動で復元されます）。
+Windows に標準で入っている MSBuild 4.8（`C:\Windows\Microsoft.NET\Framework64\v4.0.30319\MSBuild.exe`）でビルドします。.NET SDK や Visual Studio / Build Tools は不要です。
 
 ```powershell
-dotnet build src/CuaLink.sln -c Release
+.\build.cmd            # Release ビルド（Debug は .\build.cmd Debug）
 ```
 
-Release ビルドの完了時に、プロジェクトの MSBuild ターゲット（`DeployHostExe` / `DeployClientExe`）により `CuaLinkHost.exe` および `CuaLinkClient.exe` がリポジトリ直下へ自動配置されます。バージョン番号は `src/Directory.Build.props` で一元管理しています。
+`build.cmd` は次の2つを順に実行します。
+
+1. `tools\restore-tools.ps1` で、Roslyn コンパイラ（`Microsoft.Net.Compilers.Toolset`）と .NET Framework 4.8 参照アセンブリ（`Microsoft.NETFramework.ReferenceAssemblies.net48`）を NuGet から `tools\packages\` へ取得します（Windows 標準の `csc.exe` は C# 5 までしか扱えないため）。取得済みなら何もしないので、ネット接続が必要なのは初回だけです。
+2. 標準 MSBuild で `src\CuaLink.sln` をビルドします。
+
+ツール取得済みなら、MSBuild を直接実行することもできます。
+
+```powershell
+powershell -ExecutionPolicy Bypass -File tools\restore-tools.ps1   # 初回のみ
+C:\Windows\Microsoft.NET\Framework64\v4.0.30319\MSBuild.exe src\CuaLink.sln /p:Configuration=Release
+```
+
+Release ビルドの完了時に、プロジェクトの MSBuild ターゲット（`DeployHostExe` / `DeployClientExe`）により `CuaLinkHost.exe` および `CuaLinkClient.exe` がリポジトリ直下へ自動配置されます。バージョン番号・コンパイラ設定は `src/CuaLink.props` で一元管理しています。
 
 自動テストを実行する場合は、次のコマンドを使います。
 
 ```powershell
-.\src\CuaLink.Tests\bin\Release\net48\CuaLink.Tests.exe
+.\src\CuaLink.Tests\bin\Release\CuaLink.Tests.exe
 ```
 
 ---

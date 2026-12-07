@@ -1,21 +1,36 @@
-<Project Sdk="Microsoft.NET.Sdk">
+<?xml version="1.0" encoding="utf-8"?>
+<Project ToolsVersion="4.0" DefaultTargets="Build" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <Import Project="..\CuaLink.props" />
   <PropertyGroup>
+    <ProjectGuid>{A1B2C3D4-3333-4A33-8333-333333333333}</ProjectGuid>
     <OutputType>Exe</OutputType>
-    <TargetFramework>net48</TargetFramework>
     <AssemblyName>CuaLink.Tests</AssemblyName>
     <RootNamespace>CuaLink.Tests</RootNamespace>
-    <AutoGenerateBindingRedirects>false</AutoGenerateBindingRedirects>
+    <AssemblyTitle>CuaLink.Tests</AssemblyTitle>
   </PropertyGroup>
 
   <ItemGroup>
-    <PackageReference Include="Microsoft.NETFramework.ReferenceAssemblies.net48" Version="1.0.3" PrivateAssets="all" />
+    <Reference Include="System" />
+    <Reference Include="System.Core" />
     <Reference Include="Microsoft.CSharp" />
   </ItemGroup>
 
   <ItemGroup>
-    <Compile Include="..\Shared\*.cs" Link="Shared\%(Filename)%(Extension)" />
-    <Compile Include="..\CuaLinkHost\HostService.cs" Link="HostService.cs" />
-    <Compile Include="..\CuaLinkHost\HostCliOptions.cs" Link="HostCliOptions.cs" />
-    <Compile Include="..\CuaLinkClient\ClientCliOptions.cs" Link="ClientCliOptions.cs" />
+    <Compile Include="*.cs" />
+    <Compile Include="..\Shared\*.cs">
+      <Link>Shared\%(Filename)%(Extension)</Link>
+    </Compile>
+    <Compile Include="..\CuaLinkHost\HostService.cs">
+      <Link>HostService.cs</Link>
+    </Compile>
+    <Compile Include="..\CuaLinkHost\HostCliOptions.cs">
+      <Link>HostCliOptions.cs</Link>
+    </Compile>
+    <Compile Include="..\CuaLinkClient\ClientCliOptions.cs">
+      <Link>ClientCliOptions.cs</Link>
+    </Compile>
   </ItemGroup>
+
+  <Import Project="$(MSBuildToolsPath)\Microsoft.CSharp.targets" />
+  <Import Project="..\CuaLink.targets" />
 </Project>

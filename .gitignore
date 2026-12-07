@@ -17,3 +17,6 @@ mcp.json
 cualink.ini
 *.pfx
 .cualink-runtime-*
+
+# Build tools fetched by tools/restore-tools.ps1
+tools/packages/

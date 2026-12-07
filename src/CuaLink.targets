@@ -1,0 +1,43 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Project ToolsVersion="4.0" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <PropertyGroup>
+    <CuaLinkAssemblyInfoFile>$(IntermediateOutputPath)CuaLink.AssemblyInfo.g.cs</CuaLinkAssemblyInfoFile>
+  </PropertyGroup>
+
+  <Target Name="CuaLinkCheckTools" BeforeTargets="ResolveAssemblyReferences;CoreCompile">
+    <Error Condition="!Exists('$(CuaLinkRoslynDir)csc.exe') Or !Exists('$(CuaLinkRefAsmRoot).NETFramework\v4.8\mscorlib.dll')"
+           Text="Build tools not found in $(CuaLinkPackagesDir). Run 'powershell -ExecutionPolicy Bypass -File tools\restore-tools.ps1' (or build.cmd) once." />
+  </Target>
+
+  <!-- Replaces the SDK's auto-generated assembly attributes; the version comes from CuaLink.props. -->
+  <Target Name="CuaLinkGenerateAssemblyInfo"
+          Inputs="$(MSBuildThisFileDirectory)CuaLink.props;$(MSBuildProjectFullPath)"
+          Outputs="$(CuaLinkAssemblyInfoFile)">
+    <ItemGroup>
+      <CuaLinkAssemblyAttribute Include="System.Reflection.AssemblyTitleAttribute">
+        <_Parameter1>$(AssemblyTitle)</_Parameter1>
+      </CuaLinkAssemblyAttribute>
+      <CuaLinkAssemblyAttribute Include="System.Reflection.AssemblyProductAttribute">
+        <_Parameter1>$(Product)</_Parameter1>
+      </CuaLinkAssemblyAttribute>
+      <CuaLinkAssemblyAttribute Include="System.Reflection.AssemblyVersionAttribute">
+        <_Parameter1>$(Version).0</_Parameter1>
+      </CuaLinkAssemblyAttribute>
+      <CuaLinkAssemblyAttribute Include="System.Reflection.AssemblyFileVersionAttribute">
+        <_Parameter1>$(Version).0</_Parameter1>
+      </CuaLinkAssemblyAttribute>
+      <CuaLinkAssemblyAttribute Include="System.Reflection.AssemblyInformationalVersionAttribute">
+        <_Parameter1>$(Version)</_Parameter1>
+      </CuaLinkAssemblyAttribute>
+    </ItemGroup>
+    <MakeDir Directories="$(IntermediateOutputPath)" />
+    <WriteCodeFragment Language="C#" AssemblyAttributes="@(CuaLinkAssemblyAttribute)" OutputFile="$(CuaLinkAssemblyInfoFile)" />
+  </Target>
+
+  <Target Name="CuaLinkAddAssemblyInfo" BeforeTargets="CoreCompile" DependsOnTargets="CuaLinkCheckTools;CuaLinkGenerateAssemblyInfo">
+    <ItemGroup>
+      <Compile Include="$(CuaLinkAssemblyInfoFile)" />
+      <FileWrites Include="$(CuaLinkAssemblyInfoFile)" />
+    </ItemGroup>
+  </Target>
+</Project>
