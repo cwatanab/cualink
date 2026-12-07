@@ -6,7 +6,7 @@ using System.Threading;
 namespace CuaLink.Shared
 {
     /// <summary>
-    /// Lifetime of a bootstrap-extracted client folder (docs/bootstrap-spec.md §6):
+    /// Lifetime of a bootstrap-extracted client folder:
     /// holds .bootlock, cleans stale cualink-boot-* folders, and schedules self-delete exactly once.
     /// </summary>
     public sealed class EphemeralBootScope

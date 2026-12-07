@@ -34,7 +34,6 @@ namespace CuaLink.Shared
     /// <summary>
     /// Bootstrap delivery multiplexed on the tunnel port: Stage 1 loader (HTTP/HTTPS),
     /// Stage 2 bundle (HTTPS only) and Stage 3 one-time config (HTTPS only).
-    /// See docs/bootstrap-spec.md.
     /// </summary>
     public sealed class BootstrapService
     {

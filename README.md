@@ -92,10 +92,12 @@ cualink/
     │   ├── ClientCliOptions.cs
     │   ├── Program.cs
     │   └── app.manifest
-    ├── Shared/               # 共通設定(INI)・JSONマージ・TLS・逆接続トンネル・ランタイム掃除
+    ├── Shared/               # 共通設定(INI)・JSONマージ・TLS・逆接続トンネル・ブートストラップ・ランタイム掃除
+    │   ├── BootstrapService.cs
     │   ├── BoundedStreamWriter.cs
     │   ├── CliHelpers.cs
     │   ├── CuaLinkCommon.cs
+    │   ├── EphemeralBootScope.cs
     │   ├── McpConfigJson.cs
     │   ├── McpStreamInspector.cs
     │   ├── ReverseTunnelClient.cs
@@ -104,7 +106,8 @@ cualink/
     │   ├── TunnelProtocol.cs
     │   ├── TunnelSession.cs
     │   └── TunnelTls.cs
-    └── CuaLink.Tests/        # 単体・CLI・逆接続トンネル結合テストスイート
+    └── CuaLink.Tests/        # 単体・CLI・逆接続トンネル・ブートストラップ結合テストスイート
+        ├── BootstrapTests.cs
         ├── ConfigAndUtilTests.cs
         ├── CuaLink.Tests.csproj
         ├── DebugModeTests.cs
@@ -177,8 +180,8 @@ HostCertSha256=<64hex>
 | `TunnelPort` | `9000` | 操作元PCの逆接続トンネル待受ポート（TCP） |
 | `McpForwardPort` | `18080` | 操作元PCの MCP ローカル転送ポート（`127.0.0.1:18080`） |
 | `LocalDriverPort` | `8080` | 対象PC側の `cua-driver.exe` ローカル待受ポート（`127.0.0.1:8080`） |
-| `Token` | `cualink-<64hex>` | MCP Bearer 認証トークン（32文字以上必須・`cua-driver` と `.agents/mcp_config.json` で使用） |
-| `TunnelToken` | `cualink-<64hex>` | 逆接続トンネル認証専用トークン（32文字以上必須・`Token` とは別値） |
+| `Token` | `cualink-<64hex>` | MCP Bearer 認証トークン（32文字以上・UTF-8 256バイト以内・`cua-driver` と `.agents/mcp_config.json` で使用） |
+| `TunnelToken` | `cualink-<64hex>` | 逆接続トンネル認証専用トークン（32文字以上・UTF-8 256バイト以内・`Token` とは別値） |
 | `HostCertSha256` | `<64hex>` | Host TLS 証明書（`cualink-host.pfx`）の SHA-256 フィンガープリント（Client がピン留め検証） |
 
 > - 設定ファイルは UTF-8（BOMなし）で保存されます。読み込み時は `;` または `#` で始まるコメント行・空行を無視し、セクション名およびキー名の大文字・小文字を区別しません。
@@ -192,7 +195,7 @@ HostCertSha256=<64hex>
 
 ```powershell
 .\CuaLinkHost.exe [run] [options]          # 逆接続トンネルサーバを起動（既定）
-.\CuaLinkHost.exe init [--regen-token]     # cualink.ini / cualink-host.pfx / .agents/mcp_config.json を生成・更新
+.\CuaLinkHost.exe init [--regen-token] [--regen-cert] # cualink.ini / cualink-host.pfx / .agents/mcp_config.json を生成・更新
 .\CuaLinkHost.exe fw add|remove|status     # Windows ファイアウォール受信ルール（cualink-host-<port>）を管理
 ```
 
@@ -201,8 +204,8 @@ HostCertSha256=<64hex>
 - `--host <address>`: `HostAddress` を設定（`init` 時は保存、`run` 時は一時上書き）
 - `--tunnel-port <port>`: `TunnelPort` を設定（`init` 時は保存、`run` 時は一時上書き）
 - `--mcp-port <port>`: `McpForwardPort` を設定（`init` 時は保存、`run` 時は一時上書き）
-- `--token <token>`: MCP 用 `Token` を設定（32文字以上、`init` 時は保存、`run` 時は一時上書き）
-- `--tunnel-token <token>`: トンネル用 `TunnelToken` を設定（32文字以上、`init` 時は保存、`run` 時は一時上書き）
+- `--token <token>`: MCP 用 `Token` を設定（32文字以上・UTF-8 256バイト以内、`init` 時は保存、`run` 時は一時上書き）
+- `--tunnel-token <token>`: トンネル用 `TunnelToken` を設定（32文字以上・UTF-8 256バイト以内、`init` 時は保存、`run` 時は一時上書き）
 - `--port <port>`: `fw add` / `fw remove` / `fw status` の対象ポート指定
 - `--regen-token`: `init` 時に `Token`・`TunnelToken` を再生成
 - `--regen-cert`: `init` 時に Host TLS 証明書（`cualink-host.pfx`）と `HostCertSha256` を再生成
@@ -259,22 +262,22 @@ HostCertSha256=<64hex>
 
 ### ブートストラップ配布（USB を使わない導入）
 
-対象PCへファイルをコピーせずに、PowerShell のワンライナー1行で Client を導入・起動できます。詳細仕様は [docs/bootstrap-spec.md](docs/bootstrap-spec.md) を参照してください。
+対象PCへファイルをコピーせずに、PowerShell のワンライナー1行で Client を導入・起動できます。
 
 > **前提（重要）**: 操作元PCと対象PCは、LAN ケーブル直結または信頼できる閉じたネットワークで接続してください。最初の Stage 1（平文 HTTP）は改ざんを技術的に防げません。共有 LAN や不特定多数が接続するネットワークでは使用しないでください。Host 起動時にも `[WARN]` で表示されます。
 
-1. 操作元PCで、Host と同じフォルダに `CuaLinkClient.exe`・`cua-driver.exe`・`cua-driver-uia.exe` を置きます。
+1. 操作元PCで、Host と同じフォルダに `CuaLinkClient.exe`・`cua-driver.exe`・`cua-driver-uia.exe` を置きます（ファイアウォール受信ルールが未登録の場合は事前に `.\CuaLinkHost.exe fw add` を実行してください。未登録時は Host 起動時に `[WARN]` が表示されます）。
 2. `.\CuaLinkHost.exe run -b` で起動します。6桁の PIN と、対象PCで実行するワンライナーがコンソールに表示されます（ローカルインターフェースごとの代替行も表示されます）。
    ```powershell
    $w=New-Object Net.WebClient;$w.Proxy=$null;iex $w.DownloadString('http://192.168.x.x:9000/123456')
    ```
 3. 対象PCの PowerShell でワンライナーを実行し、UAC を承認します。スクリプトは次の順に処理します。
    - `%TEMP%\cualink-boot-<16桁hex>` を作り、バンドル（3つの exe のみ）を TLS 1.2・証明書ピン留めでダウンロードします。
-   - SHA-256 を検証して展開し、`CuaLinkClient.exe --ephemeral ...` を管理者権限で起動します。
+   - SHA-256 と ZIP エントリ（3ファイルの許可リスト）を検証して展開し、`CuaLinkClient.exe --ephemeral ...` を管理者権限で起動します。
    - 失敗時や UAC をキャンセルした場合は、作成したフォルダを削除します。
 4. Client は接続設定（トークン類）を TLS 経由で1回だけ取得し、メモリ上にだけ保持します。対象PCに `cualink.ini` は書き込まれません。
 5. 最初のトンネル認証が成功した時点で配布は自動停止し、以降の要求には `410 Gone` を返します。再配布するには Host を再起動してください（新しい PIN が発行されます）。
-6. Client を終了すると実行フォルダは自動で削除されます。サインアウトやシャットダウンで終了した場合は、次回再起動時に削除するよう予約します。削除し損ねたフォルダは、次回のブートストラップ起動時に安全確認をしてから削除します。
+6. Client を終了すると実行フォルダは自動で削除されます。サインアウトやシャットダウンで終了した場合（または削除ヘルパーを起動できなかった場合）は、次回再起動時に削除するよう予約します。削除し損ねたフォルダは、次回のブートストラップ起動時に安全確認をしてから削除します。
 
 保護の仕組みは次のとおりです。
 - PIN の誤りが5回に達すると配布をロックアウトし、以降はすべての要求に `403` を返します。PIN 形式でないパス（`/favicon.ico` など）には `404` を返し、誤り回数には数えません。
@@ -339,7 +342,8 @@ Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:$($cfg.McpForwardPort)/mcp
 | :--- | :--- | :--- |
 | 直結直後にすぐ接続されない | DHCPが存在しない場合、リンクローカル（`169.254.x.x`）の割当に10〜30秒かかります | `CuaLinkClient` が2.5秒間隔で自動リトライするため、そのまま待機します |
 | `.local` で名前解決できない | グループポリシー等でmDNSが無効化されている場合があります | `cualink.ini` の `HostAddress` に操作元PCの IPv4 アドレス（`ipconfig` で確認した DHCP IP または `169.254.x.x`）を設定するか、`--host <IP>` を指定して起動します |
-| `Authentication error` / `TLS verification error` で終了する | `TunnelToken` または `HostCertSha256` が一致していないか、別IPのClientが既に接続中です | 操作元PCの `cualink.ini` を対象PCへ再コピーします。v0.1.0 からの移行時は Host で `init` を再実行し、Host / Client 双方を v0.2.0 へ更新してください |
+| `Authentication error` / `TLS verification error` で終了する | `TunnelToken` または `HostCertSha256` が一致していません | 操作元PCの `cualink.ini` を対象PCへ再コピーします。v0.1.0 からの移行時は Host で `init` を再実行し、Host / Client 双方を v0.2.0 へ更新してください |
+| `Host rejected connection` で接続できずリトライを繰り返す | 別の Client が既に接続中です（同一IPを含む重複接続はアクティブなセッションを保護するため拒否されます） | 既存の Client を終了してから接続します |
 | ポート変更・exe 移動後に接続できない | 変更前のポートまたは旧 exe パスのみ FW 許可されている可能性があります | `.\CuaLinkHost.exe fw add` を再実行してルール（`cualink-host-<port>`）を更新します |
 | 書き込み保護USB等で実行した場合 | `cualink.ini` があるフォルダに一時フォルダを作成できません | `CuaLinkClient` は自動的に `%TEMP%` へフォールバックして `.cualink-runtime-*` を作成します |
 | UAC暗転画面が操作できない | Windowsのセキュアデスクトップ上の UAC 確認画面そのものは High-IL でも操作できません | 昇格済みアプリ・インストーラ画面は High-IL 起動で操作できます。UAC 確認画面そのものは人が承認してください。やむを得ない場合のみ一時的にレジストリ `PromptOnSecureDesktop=0` を使用し、作業後に `1` へ戻します。この操作はOS設定の変更を伴います |

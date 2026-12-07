@@ -161,7 +161,7 @@ namespace CuaLink.Shared
 
     /// <summary>
     /// Guards, locking, stale cleanup and self-delete for bootstrap-extracted
-    /// %TEMP%\cualink-boot-&lt;16hex&gt; folders (docs/bootstrap-spec.md §6).
+    /// %TEMP%\cualink-boot-&lt;16hex&gt; folders.
     /// </summary>
     public static class BootDirectoryManager
     {
@@ -212,7 +212,7 @@ namespace CuaLink.Shared
             return full;
         }
 
-        /// <summary>Evaluates all §6.4 guard conditions. On success, returns the normalized path.</summary>
+        /// <summary>Evaluates all safety guard conditions. On success, returns the normalized path.</summary>
         public static bool IsDeletableBootDirectory(string path, out string normalizedPath, out string reason)
         {
             normalizedPath = null;
