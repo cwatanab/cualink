@@ -71,7 +71,7 @@ namespace CuaLinkHost
                 configDir = baseDir;
             var hostCertPath = CuaLinkConfig.GetHostCertPath(configDir);
 
-            return RunServer(config, mcpConfigPath, hostCertPath, options.Debug);
+            return RunServer(config, mcpConfigPath, hostCertPath, options.Debug, options.Bootstrap, baseDir);
         }
 
         private static int RunFirewallCommand(string action, string configPath, bool configPathExplicit, int? portOverride)
@@ -144,8 +144,18 @@ namespace CuaLinkHost
             }
         }
 
-        private static int RunServer(CuaLinkConfig cfg, string mcpConfigPath, string hostCertPath, bool debug)
+        private static int RunServer(CuaLinkConfig cfg, string mcpConfigPath, string hostCertPath, bool debug, bool bootstrap, string baseDir)
         {
+            if (bootstrap)
+            {
+                var missing = BootstrapService.FindMissingBundleFiles(baseDir);
+                if (missing.Count > 0)
+                {
+                    CliLogger.ErrorRaw("Error: --bootstrap requires these files next to CuaLinkHost.exe: " + string.Join(", ", missing));
+                    return 1;
+                }
+            }
+
             CliLogger.Info("Endpoint: " + cfg.HostAddress + ":" + cfg.TunnelPort + " -> 127.0.0.1:" + cfg.McpForwardPort + "/mcp (TLS 1.2)");
             CliLogger.Info("MCP config: " + mcpConfigPath);
             if (debug)
@@ -159,6 +169,9 @@ namespace CuaLinkHost
                 try
                 {
                     serverCert = TunnelTls.LoadPfxCertificate(hostCertPath);
+                    BootstrapService bootstrapService = null;
+                    if (bootstrap)
+                        bootstrapService = CreateBootstrap(cfg, serverCert, baseDir);
                     server = new ReverseTunnelServer(
                         cfg.TunnelPort,
                         cfg.McpForwardPort,
@@ -172,9 +185,12 @@ namespace CuaLinkHost
                             else
                                 CliLogger.Info("Status: Listening :" + cfg.TunnelPort);
                         },
-                        debugLog: debug ? (Action<string>)CliLogger.Debug : null);
+                        debugLog: debug ? (Action<string>)CliLogger.Debug : null,
+                        bootstrap: bootstrapService);
 
                     server.Start();
+                    if (bootstrapService != null)
+                        PrintBootstrapInfo(cfg, bootstrapService);
                     CliLogger.Info("Press Ctrl+C to stop");
 
                     stopEvent.Wait();
@@ -201,6 +217,37 @@ namespace CuaLinkHost
             }
         }
 
+        private static BootstrapService CreateBootstrap(CuaLinkConfig cfg, System.Security.Cryptography.X509Certificates.X509Certificate2 serverCert, string baseDir)
+        {
+            var fingerprint = TunnelTls.ComputeSha256Fingerprint(serverCert);
+            if (!string.Equals(TunnelTls.NormalizeFingerprint(cfg.HostCertSha256), fingerprint, StringComparison.Ordinal))
+                throw new InvalidOperationException("HostCertSha256 in config does not match the host certificate. Re-run 'CuaLinkHost.exe init'.");
+            var service = BootstrapService.Create(baseDir, cfg, fingerprint, CliLogger.Info);
+            CliLogger.Info("Bootstrap bundle: " + service.BundleLength.ToString(System.Globalization.CultureInfo.InvariantCulture) + " bytes, SHA-256 " + service.BundleSha256);
+            return service;
+        }
+
+        private static void PrintBootstrapInfo(CuaLinkConfig cfg, BootstrapService service)
+        {
+            if (!HostService.IsFirewallRulePresent(cfg.TunnelPort))
+                CliLogger.Info("[WARN] Firewall rule for TCP " + cfg.TunnelPort + " not found. Run 'CuaLinkHost.exe fw add' if the target PC cannot connect.");
+            CliLogger.Info("[WARN] Bootstrap requires a trusted direct/closed network. Do not use on shared LANs.");
+            CliLogger.Info("Bootstrap enabled (PIN " + service.Pin + "). Run on the target PC in PowerShell:");
+            if (BootstrapService.IsSafeHostName(cfg.HostAddress))
+                Console.WriteLine("  " + BootstrapService.BuildOneLiner(cfg.HostAddress, cfg.TunnelPort, service.Pin));
+            var addrs = BootstrapService.GetLocalIPv4Addresses();
+            if (addrs.Count > 0)
+            {
+                CliLogger.Info("Fallback (by local interface):");
+                foreach (var kv in addrs)
+                {
+                    if (string.Equals(kv.Value, cfg.HostAddress, StringComparison.OrdinalIgnoreCase)) continue;
+                    Console.WriteLine("  # " + kv.Key);
+                    Console.WriteLine("  " + BootstrapService.BuildOneLiner(kv.Value, cfg.TunnelPort, service.Pin));
+                }
+            }
+        }
+
         private static void PrintUsage()
         {
             Console.WriteLine("CuaLink Host v" + CuaLinkUtil.GetAppVersion() + " (CLI)");
@@ -219,6 +266,7 @@ namespace CuaLinkHost
             Console.WriteLine("  --port <port>             Target port for fw add / fw remove / fw status");
             Console.WriteLine("  --regen-token             Regenerate tokens during init");
             Console.WriteLine("  --regen-cert              Regenerate host TLS certificate during init");
+            Console.WriteLine("  -b, --bootstrap           Serve a one-time client bootstrap (PowerShell one-liner) on TunnelPort");
             Console.WriteLine("  -d, --debug               Enable debug logs (tunnel events and MCP summaries)");
             Console.WriteLine("  -v, --version             Show version");
             Console.WriteLine("  -h, --help                Show this help");

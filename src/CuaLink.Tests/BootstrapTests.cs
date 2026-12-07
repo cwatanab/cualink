@@ -1,0 +1,944 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.IO.Compression;
+using System.Linq;
+using System.Net;
+using System.Net.Sockets;
+using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
+using CuaLink.Shared;
+using CuaLinkClient;
+
+namespace CuaLink.Tests
+{
+    internal static class BootstrapTests
+    {
+        public static IEnumerable<TestCase> GetTests()
+        {
+            yield return TestCase.Async("Bootstrap_Disabled_HttpRejected_TunnelStillWorks", Bootstrap_Disabled_HttpRejected_TunnelStillWorks);
+            yield return TestCase.Async("Bootstrap_Stage1_ReturnsScriptWithoutSecrets", Bootstrap_Stage1_ReturnsScriptWithoutSecrets);
+            yield return TestCase.Async("Bootstrap_Stage2_BundleOnlyOverPinnedTls", Bootstrap_Stage2_BundleOnlyOverPinnedTls);
+            yield return TestCase.Async("Bootstrap_Stage3_ConfigOnceOverPinnedTls", Bootstrap_Stage3_ConfigOnceOverPinnedTls);
+            yield return TestCase.Async("Bootstrap_FullFlow_ThenTunnel_DisablesBootstrap", Bootstrap_FullFlow_ThenTunnel_DisablesBootstrap);
+            yield return TestCase.Async("Bootstrap_BeforeAuth_Stage1And2Repeatable", Bootstrap_BeforeAuth_Stage1And2Repeatable);
+            yield return TestCase.Async("Bootstrap_PinLockout_AndNonPinPathsNotCounted", Bootstrap_PinLockout_AndNonPinPathsNotCounted);
+            yield return TestCase.Async("Bootstrap_PoolSaturated_TunnelStillConnects", Bootstrap_PoolSaturated_TunnelStillConnects);
+            yield return TestCase.Async("Bootstrap_PrependByteStreamTunnel_LargePayloadAndDisconnect", Bootstrap_PrependByteStreamTunnel_LargePayloadAndDisconnect);
+            yield return TestCase.Sync("Bootstrap_PrependByteStream_YieldsPrefixThenInner", Bootstrap_PrependByteStream_YieldsPrefixThenInner);
+            yield return TestCase.Sync("Bootstrap_Guard_AcceptsValidAndShortPath_RejectsUnsafe", Bootstrap_Guard_AcceptsValidAndShortPath_RejectsUnsafe);
+            yield return TestCase.Sync("Bootstrap_StaleCleanup_RemovesOnlyStale", Bootstrap_StaleCleanup_RemovesOnlyStale);
+            yield return TestCase.Sync("Bootstrap_ClientCli_EphemeralCombinations", Bootstrap_ClientCli_EphemeralCombinations);
+            yield return TestCase.Sync("Bootstrap_ClientCli_EphemeralConfigMerge", Bootstrap_ClientCli_EphemeralConfigMerge);
+            yield return TestCase.Sync("Bootstrap_Scope_SelfDeleteUsesLauncher_AndRebootOnSessionEnd", Bootstrap_Scope_SelfDeleteUsesLauncher_AndRebootOnSessionEnd);
+            yield return TestCase.Sync("Bootstrap_DeleteCommandLine_Shape", Bootstrap_DeleteCommandLine_Shape);
+            yield return TestCase.Async("Bootstrap_EphemeralClient_ConfigFetchFailure_SelfDeletes", Bootstrap_EphemeralClient_ConfigFetchFailure_SelfDeletes);
+            yield return TestCase.Async("Bootstrap_EphemeralClient_DriverMissing_SelfDeletes", Bootstrap_EphemeralClient_DriverMissing_SelfDeletes);
+            yield return TestCase.Async("Bootstrap_EphemeralClient_PortInUse_SelfDeletes", Bootstrap_EphemeralClient_PortInUse_SelfDeletes);
+            yield return TestCase.Async("Bootstrap_Stage1Script_PowerShell_DownloadsVerifiesExtracts", Bootstrap_Stage1Script_PowerShell_DownloadsVerifiesExtracts);
+            yield return TestCase.Async("Bootstrap_Stage1Script_PowerShell_RollsBackOnLaunchFailure", Bootstrap_Stage1Script_PowerShell_RollsBackOnLaunchFailure);
+        }
+
+        // ---------- helpers ----------
+
+        private sealed class Fixture : IDisposable
+        {
+            public string BundleDir;
+            public CuaLinkConfig Config;
+            public BootstrapService Service;
+            public ReverseTunnelServer Server;
+            public MockEchoServer Echo;
+            public int Port => Server.BoundControlPort;
+
+            public void Dispose()
+            {
+                try { Server?.Dispose(); } catch { }
+                try { Echo?.Dispose(); } catch { }
+                if (BundleDir != null) CuaLinkUtil.TryDeleteDirectoryForcefully(BundleDir, out _);
+            }
+        }
+
+        private static int GetFreePort()
+        {
+            var l = new TcpListener(IPAddress.Loopback, 0);
+            l.Start();
+            int port = ((IPEndPoint)l.LocalEndpoint).Port;
+            l.Stop();
+            return port;
+        }
+
+        private static string CreateBundleSourceDir()
+        {
+            var dir = TestUtil.CreateTempDir();
+            var rnd = new Random(1234);
+            foreach (var name in BootstrapService.BundleFileNames)
+            {
+                var data = new byte[4096 + rnd.Next(4096)];
+                rnd.NextBytes(data);
+                File.WriteAllBytes(Path.Combine(dir, name), data);
+            }
+            // Secrets next to the exes must never be bundled.
+            File.WriteAllText(Path.Combine(dir, CuaLinkConfig.ConfigFileName), "Token=secret");
+            File.WriteAllText(Path.Combine(dir, "cualink-host.pfx"), "pfx");
+            return dir;
+        }
+
+        private static Fixture StartFixture(bool withEcho = false)
+        {
+            var f = new Fixture();
+            try
+            {
+                f.BundleDir = CreateBundleSourceDir();
+                int port = GetFreePort();
+                f.Config = new CuaLinkConfig
+                {
+                    HostAddress = "127.0.0.1",
+                    TunnelPort = port,
+                    Token = CuaLinkUtil.GenerateToken(),
+                    TunnelToken = CuaLinkUtil.GenerateToken(),
+                    HostCertSha256 = TestUtil.TestCertSha256
+                };
+                f.Service = BootstrapService.Create(f.BundleDir, f.Config, TestUtil.TestCertSha256, null);
+                if (withEcho) f.Echo = new MockEchoServer();
+                f.Server = new ReverseTunnelServer(port, 0, f.Config.TunnelToken, TestUtil.TestCert, null, null, bootstrap: f.Service);
+                f.Server.Start();
+                return f;
+            }
+            catch
+            {
+                f.Dispose();
+                throw;
+            }
+        }
+
+        private static async Task<BootstrapService.HttpResult> HttpGetAsync(int port, string path)
+        {
+            using (var client = new TcpClient())
+            {
+                await client.ConnectAsync(IPAddress.Loopback, port).ConfigureAwait(false);
+                var stream = client.GetStream();
+                return await BootstrapService.SendGetAsync(client, stream, "127.0.0.1", port, path, 64 * 1024 * 1024, 5000, CancellationToken.None).ConfigureAwait(false);
+            }
+        }
+
+        private static Task<BootstrapService.HttpResult> HttpsGetAsync(int port, string path)
+        {
+            return BootstrapService.PinnedHttpsGetAsync("127.0.0.1", port, TestUtil.TestCertSha256, path, 64 * 1024 * 1024, 5000, CancellationToken.None);
+        }
+
+        private static string WrongPin(string pin)
+        {
+            int v = (int.Parse(pin) + 1) % 1000000;
+            return v.ToString("D6");
+        }
+
+        private static string Sha256Hex(byte[] data)
+        {
+            using (var sha = SHA256.Create())
+                return CuaLinkUtil.ToLowerHex(sha.ComputeHash(data));
+        }
+
+        private static string NewBootDir(string root, string idOverride = null, bool marker = true)
+        {
+            var id = idOverride ?? CuaLinkUtil.GenerateRandomHex(8);
+            var dir = Path.Combine(root, BootDirectoryManager.DirectoryPrefix + id);
+            Directory.CreateDirectory(dir);
+            if (marker) File.WriteAllText(Path.Combine(dir, BootDirectoryManager.MarkerFileName), id, Encoding.ASCII);
+            return dir;
+        }
+
+        // ---------- §8-1 ----------
+
+        private static async Task Bootstrap_Disabled_HttpRejected_TunnelStillWorks()
+        {
+            var token = CuaLinkUtil.GenerateToken();
+            using (var echo = new MockEchoServer())
+            using (var server = new ReverseTunnelServer(0, 0, token, TestUtil.TestCert, null, null))
+            {
+                server.Start();
+                using (var raw = new TcpClient())
+                {
+                    await raw.ConnectAsync(IPAddress.Loopback, server.BoundControlPort);
+                    var s = raw.GetStream();
+                    var req = Encoding.ASCII.GetBytes("GET /123456 HTTP/1.1\r\nHost: x\r\n\r\n");
+                    await s.WriteAsync(req, 0, req.Length);
+                    var buf = new byte[256];
+                    var readTask = s.ReadAsync(buf, 0, buf.Length);
+                    var done = await Task.WhenAny(readTask, Task.Delay(5000));
+                    TestUtil.Assert(done == readTask, "Connection should be closed promptly");
+                    int n = 0;
+                    try { n = await readTask; } catch (IOException) { n = 0; }
+                    var text = Encoding.ASCII.GetString(buf, 0, n);
+                    TestUtil.Assert(!text.StartsWith("HTTP/", StringComparison.Ordinal), "No HTTP response without --bootstrap");
+                }
+
+                using (var client = new ReverseTunnelClient("127.0.0.1", server.BoundControlPort, echo.Port, token, TestUtil.TestCertSha256, null, null))
+                {
+                    client.Start();
+                    await TestUtil.WaitUntilAsync(() => server.IsClientConnected, 5000, "tunnel connect");
+                    var payload = Encoding.UTF8.GetBytes("still works");
+                    var echoed = await TestUtil.EchoRoundTripAsync(server.BoundForwardPort, payload);
+                    TestUtil.Assert(payload.SequenceEqual(echoed), "Echo mismatch");
+                }
+            }
+        }
+
+        // ---------- §8-2 ----------
+
+        private static async Task Bootstrap_Stage1_ReturnsScriptWithoutSecrets()
+        {
+            using (var f = StartFixture())
+            {
+                var r = await HttpGetAsync(f.Port, "/" + f.Service.Pin);
+                TestUtil.Assert(r.Status == 200, "Stage 1 should be 200, got " + r.Status);
+                var script = Encoding.UTF8.GetString(r.Body);
+                TestUtil.Assert(script.Contains("$pin='" + f.Service.Pin + "'"), "Script should embed the PIN");
+                TestUtil.Assert(script.Contains(f.Service.BundleSha256), "Script should embed BundleSha256");
+                TestUtil.Assert(script.Contains(TestUtil.TestCertSha256), "Script should embed cert fingerprint");
+                TestUtil.Assert(script.Contains("$h='127.0.0.1'"), "Script should embed resolved host");
+                TestUtil.Assert(!script.Contains(f.Config.Token), "Script must not contain Token");
+                TestUtil.Assert(!script.Contains(f.Config.TunnelToken), "Script must not contain TunnelToken");
+
+                var r2 = await HttpGetAsync(f.Port, "/" + f.Service.Pin + "/");
+                TestUtil.Assert(r2.Status == 200, "Stage 1 with trailing slash should be 200");
+
+                var r3 = await HttpsGetAsync(f.Port, "/" + f.Service.Pin);
+                TestUtil.Assert(r3.Status == 200, "Stage 1 over HTTPS should be 200");
+
+                TestUtil.Assert(BootstrapService.ResolveHost("evil';calc;'", IPAddress.Parse("10.1.2.3")) == "10.1.2.3", "Unsafe Host header falls back to local address");
+                TestUtil.Assert(BootstrapService.ResolveHost("my-host.local:9000", null) == "my-host.local", "Port is stripped from Host header");
+            }
+        }
+
+        // ---------- §8-3 ----------
+
+        private static async Task Bootstrap_Stage2_BundleOnlyOverPinnedTls()
+        {
+            using (var f = StartFixture())
+            {
+                var plain = await HttpGetAsync(f.Port, "/" + f.Service.Pin + "/bundle.zip");
+                TestUtil.Assert(plain.Status == 400, "Plain HTTP bundle should be 400, got " + plain.Status);
+
+                var r = await HttpsGetAsync(f.Port, "/" + f.Service.Pin + "/bundle.zip");
+                TestUtil.Assert(r.Status == 200, "Bundle over TLS should be 200, got " + r.Status);
+                TestUtil.Assert(Sha256Hex(r.Body) == f.Service.BundleSha256, "BundleSha256 mismatch");
+
+                using (var zip = new ZipArchive(new MemoryStream(r.Body), ZipArchiveMode.Read))
+                {
+                    var names = zip.Entries.Select(e => e.FullName).OrderBy(n => n, StringComparer.Ordinal).ToArray();
+                    var expected = BootstrapService.BundleFileNames.OrderBy(n => n, StringComparer.Ordinal).ToArray();
+                    TestUtil.Assert(names.SequenceEqual(expected), "Bundle must contain exactly the 3 executables: " + string.Join(",", names));
+                    foreach (var e in zip.Entries)
+                    {
+                        using (var es = e.Open())
+                        using (var ms = new MemoryStream())
+                        {
+                            es.CopyTo(ms);
+                            var src = File.ReadAllBytes(Path.Combine(f.BundleDir, e.FullName));
+                            TestUtil.Assert(src.SequenceEqual(ms.ToArray()), "Bundle entry differs: " + e.FullName);
+                        }
+                    }
+                }
+
+                bool rejected = false;
+                try
+                {
+                    await BootstrapService.PinnedHttpsGetAsync("127.0.0.1", f.Port, new string('0', 64), "/" + f.Service.Pin + "/bundle.zip", 1024, 3000, CancellationToken.None);
+                }
+                catch (Exception)
+                {
+                    rejected = true;
+                }
+                TestUtil.Assert(rejected, "Wrong fingerprint must be rejected");
+            }
+        }
+
+        // ---------- §8-4 ----------
+
+        private static async Task Bootstrap_Stage3_ConfigOnceOverPinnedTls()
+        {
+            using (var f = StartFixture())
+            {
+                var plain = await HttpGetAsync(f.Port, "/" + f.Service.Pin + "/config");
+                TestUtil.Assert(plain.Status == 400, "Plain HTTP config should be 400");
+                TestUtil.Assert(!f.Service.ConfigDelivered, "Plain request must not consume the config");
+
+                var cfg = await BootstrapService.FetchConfigAsync("127.0.0.1", f.Port, TestUtil.TestCertSha256, f.Service.Pin, 5000, CancellationToken.None);
+                TestUtil.Assert(cfg.Token == f.Config.Token, "Token mismatch");
+                TestUtil.Assert(cfg.TunnelToken == f.Config.TunnelToken, "TunnelToken mismatch");
+                TestUtil.Assert(TunnelTls.NormalizeFingerprint(cfg.HostCertSha256) == TestUtil.TestCertSha256, "HostCertSha256 mismatch");
+                TestUtil.Assert(cfg.TunnelPort == f.Config.TunnelPort, "TunnelPort mismatch");
+                TestUtil.Assert(cfg.McpForwardPort == f.Config.McpForwardPort && cfg.LocalDriverPort == f.Config.LocalDriverPort, "Port mismatch");
+                TestUtil.Assert(cfg.HostAddress == f.Config.HostAddress, "HostAddress mismatch");
+
+                var second = await HttpsGetAsync(f.Port, "/" + f.Service.Pin + "/config");
+                TestUtil.Assert(second.Status == 410, "Second config request should be 410, got " + second.Status);
+
+                bool msgOk = false;
+                try
+                {
+                    await BootstrapService.FetchConfigAsync("127.0.0.1", f.Port, TestUtil.TestCertSha256, f.Service.Pin, 5000, CancellationToken.None);
+                }
+                catch (InvalidOperationException ex)
+                {
+                    msgOk = ex.Message.Contains("already retrieved by another client");
+                }
+                TestUtil.Assert(msgOk, "410 should surface the interception message");
+            }
+        }
+
+        // ---------- §8-5 ----------
+
+        private static async Task Bootstrap_FullFlow_ThenTunnel_DisablesBootstrap()
+        {
+            using (var f = StartFixture(withEcho: true))
+            {
+                var pin = f.Service.Pin;
+                TestUtil.Assert((await HttpGetAsync(f.Port, "/" + pin)).Status == 200, "Stage 1");
+                TestUtil.Assert((await HttpsGetAsync(f.Port, "/" + pin + "/bundle.zip")).Status == 200, "Stage 2");
+                var cfg = await BootstrapService.FetchConfigAsync("127.0.0.1", f.Port, TestUtil.TestCertSha256, pin, 5000, CancellationToken.None);
+
+                using (var client = new ReverseTunnelClient("127.0.0.1", f.Port, f.Echo.Port, cfg.TunnelToken, cfg.HostCertSha256, null, null))
+                {
+                    client.Start();
+                    await TestUtil.WaitUntilAsync(() => f.Server.IsClientConnected, 5000, "tunnel connect");
+                    var payload = Encoding.UTF8.GetBytes("bootstrap tunnel");
+                    var echoed = await TestUtil.EchoRoundTripAsync(f.Server.BoundForwardPort, payload);
+                    TestUtil.Assert(payload.SequenceEqual(echoed), "Echo mismatch");
+
+                    TestUtil.Assert(f.Service.State == BootstrapState.Disabled, "Bootstrap should be disabled after tunnel auth");
+                    TestUtil.Assert((await HttpGetAsync(f.Port, "/" + pin)).Status == 410, "Stage 1 after auth should be 410");
+                    TestUtil.Assert((await HttpsGetAsync(f.Port, "/" + pin + "/bundle.zip")).Status == 410, "Stage 2 after auth should be 410");
+                    TestUtil.Assert((await HttpsGetAsync(f.Port, "/" + pin + "/config")).Status == 410, "Stage 3 after auth should be 410");
+                    TestUtil.Assert((await HttpGetAsync(f.Port, "/favicon.ico")).Status == 410, "Any request after auth should be 410");
+                    TestUtil.Assert(f.Server.IsClientConnected, "Tunnel must stay connected");
+                }
+            }
+        }
+
+        // ---------- §8-6 ----------
+
+        private static async Task Bootstrap_BeforeAuth_Stage1And2Repeatable()
+        {
+            using (var f = StartFixture())
+            {
+                for (int i = 0; i < 3; i++)
+                {
+                    TestUtil.Assert((await HttpGetAsync(f.Port, "/" + f.Service.Pin)).Status == 200, "Stage 1 repeat " + i);
+                    var b = await HttpsGetAsync(f.Port, "/" + f.Service.Pin + "/bundle.zip");
+                    TestUtil.Assert(b.Status == 200 && Sha256Hex(b.Body) == f.Service.BundleSha256, "Stage 2 repeat " + i);
+                }
+                TestUtil.Assert(f.Service.State == BootstrapState.Active, "Should remain active");
+            }
+        }
+
+        // ---------- §8-7 ----------
+
+        private static async Task Bootstrap_PinLockout_AndNonPinPathsNotCounted()
+        {
+            using (var f = StartFixture())
+            {
+                var pin = f.Service.Pin;
+                foreach (var p in new[] { "/favicon.ico", "/", "/abc", "/12345", "/1234567", "/favicon.ico", "/robots.txt" })
+                {
+                    var r = await HttpGetAsync(f.Port, p);
+                    TestUtil.Assert(r.Status == 404, "Non-PIN path " + p + " should be 404, got " + r.Status);
+                }
+                var unknownSub = await HttpGetAsync(f.Port, "/" + pin + "/nope");
+                TestUtil.Assert(unknownSub.Status == 404, "Unknown sub-path with valid PIN should be 404");
+                TestUtil.Assert(f.Service.State == BootstrapState.Active, "404s must not count toward lockout");
+
+                var wrong = WrongPin(pin);
+                for (int i = 0; i < BootstrapService.MaxPinFailures; i++)
+                {
+                    var r = await HttpGetAsync(f.Port, "/" + wrong + (i % 2 == 0 ? "" : "/config"));
+                    TestUtil.Assert(r.Status == 403, "Wrong PIN should be 403");
+                }
+                TestUtil.Assert(f.Service.State == BootstrapState.LockedOut, "Should be locked out after 5 failures");
+                TestUtil.Assert((await HttpGetAsync(f.Port, "/" + pin)).Status == 403, "Correct PIN after lockout should be 403");
+                TestUtil.Assert((await HttpsGetAsync(f.Port, "/" + pin + "/config")).Status == 403, "Config after lockout should be 403");
+                TestUtil.Assert((await HttpGetAsync(f.Port, "/favicon.ico")).Status == 403, "Everything after lockout should be 403");
+            }
+        }
+
+        // ---------- §8-8 ----------
+
+        private static async Task Bootstrap_PoolSaturated_TunnelStillConnects()
+        {
+            using (var f = StartFixture(withEcho: true))
+            {
+                var holders = new List<TcpClient>();
+                try
+                {
+                    for (int i = 0; i < BootstrapService.MaxBootstrapConnections; i++)
+                    {
+                        var c = new TcpClient();
+                        await c.ConnectAsync(IPAddress.Loopback, f.Port);
+                        await c.GetStream().WriteAsync(new[] { (byte)'G' }, 0, 1);
+                        holders.Add(c);
+                    }
+                    await Task.Delay(300);
+
+                    using (var extra = new TcpClient())
+                    {
+                        await extra.ConnectAsync(IPAddress.Loopback, f.Port);
+                        var s = extra.GetStream();
+                        var req = Encoding.ASCII.GetBytes("GET /" + f.Service.Pin + " HTTP/1.1\r\n\r\n");
+                        await s.WriteAsync(req, 0, req.Length);
+                        try { await TestUtil.AssertSocketClosesPromptlyAsync(s, 3000, "Bootstrap request beyond the pool limit should be closed"); }
+                        catch (IOException) { /* already reset: closed promptly */ }
+                    }
+
+                    using (var client = new ReverseTunnelClient("127.0.0.1", f.Port, f.Echo.Port, f.Config.TunnelToken, TestUtil.TestCertSha256, null, null))
+                    {
+                        client.Start();
+                        await TestUtil.WaitUntilAsync(() => f.Server.IsClientConnected, 4000, "tunnel connect while bootstrap pool is saturated");
+                    }
+                }
+                finally
+                {
+                    foreach (var h in holders) h.Close();
+                }
+            }
+        }
+
+        // ---------- §8-9 ----------
+
+        private static async Task Bootstrap_PrependByteStreamTunnel_LargePayloadAndDisconnect()
+        {
+            using (var f = StartFixture(withEcho: true))
+            {
+                using (var client = new ReverseTunnelClient("127.0.0.1", f.Port, f.Echo.Port, f.Config.TunnelToken, TestUtil.TestCertSha256, null, null))
+                {
+                    client.Start();
+                    await TestUtil.WaitUntilAsync(() => f.Server.IsClientConnected, 5000, "tunnel connect");
+
+                    var big = new byte[1024 * 1024];
+                    new Random(7).NextBytes(big);
+                    var echoed = await TestUtil.EchoRoundTripAsync(f.Server.BoundForwardPort, big);
+                    TestUtil.Assert(big.SequenceEqual(echoed), "1MB payload mismatch");
+
+                    var tasks = Enumerable.Range(0, 8).Select(async i =>
+                    {
+                        var d = new byte[64 * 1024];
+                        new Random(i + 100).NextBytes(d);
+                        var e = await TestUtil.EchoRoundTripAsync(f.Server.BoundForwardPort, d);
+                        TestUtil.Assert(d.SequenceEqual(e), "Concurrent stream " + i + " mismatch");
+                    }).ToArray();
+                    await Task.WhenAll(tasks);
+                }
+                await TestUtil.WaitUntilAsync(() => !f.Server.IsClientConnected, 5000, "server notices client disconnect");
+            }
+        }
+
+        private static void Bootstrap_PrependByteStream_YieldsPrefixThenInner()
+        {
+            var inner = new MemoryStream(); inner.Write(Encoding.ASCII.GetBytes("BCDEF"), 0, 5); inner.Position = 0;
+            using (var s = new PrependByteStream(inner, new[] { (byte)'A' }))
+            {
+                var buf = new byte[10];
+                int n1 = s.Read(buf, 0, 10);
+                TestUtil.Assert(n1 == 1 && buf[0] == (byte)'A', "First read should return only the prefix");
+                int n2 = s.ReadAsync(buf, 0, 10).GetAwaiter().GetResult();
+                TestUtil.Assert(n2 == 5 && Encoding.ASCII.GetString(buf, 0, 5) == "BCDEF", "Then the inner stream");
+                TestUtil.Assert(s.Read(buf, 0, 10) == 0, "EOF passes through");
+                s.Write(new byte[] { 1, 2 }, 0, 2);
+                TestUtil.Assert(inner.Length == 7, "Writes are delegated to inner");
+            }
+            TestUtil.AssertThrows<ObjectDisposedException>(() => inner.ReadByte(), "Dispose closes the inner stream");
+        }
+
+        // ---------- §8-10 ----------
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern uint GetShortPathName(string lpszLongPath, StringBuilder lpszShortPath, uint cchBuffer);
+
+        private static void Bootstrap_Guard_AcceptsValidAndShortPath_RejectsUnsafe()
+        {
+            var root = Path.Combine(TestUtil.CreateTempDir(), "long folder name with spaces");
+            Directory.CreateDirectory(root);
+            try
+            {
+                var good = NewBootDir(root);
+                File.WriteAllBytes(Path.Combine(good, "CuaLinkClient.exe"), new byte[1]);
+                File.WriteAllBytes(Path.Combine(good, BootDirectoryManager.LockFileName), new byte[0]);
+                Directory.CreateDirectory(Path.Combine(good, RuntimeDirectoryManager.DirectoryPrefix + "abcd"));
+                TestUtil.Assert(BootDirectoryManager.IsDeletableBootDirectory(good, out string norm, out string reason), "Valid folder should be accepted: " + reason);
+                TestUtil.Assert(string.Equals(norm, good, StringComparison.OrdinalIgnoreCase), "Normalized path should equal long path");
+                TestUtil.Assert(BootDirectoryManager.IsDeletableBootDirectory(good.ToUpperInvariant(), out _, out _) || !Directory.Exists(good.ToUpperInvariant()), "Case-insensitive name");
+
+                var sb = new StringBuilder(1024);
+                uint n = GetShortPathName(good, sb, (uint)sb.Capacity);
+                var shortPath = n > 0 ? sb.ToString() : null;
+                if (shortPath != null && !string.Equals(shortPath, good, StringComparison.OrdinalIgnoreCase))
+                {
+                    TestUtil.Assert(BootDirectoryManager.IsDeletableBootDirectory(shortPath, out string normShort, out string r2), "8.3 path should be accepted: " + r2);
+                    TestUtil.Assert(string.Equals(normShort, good, StringComparison.OrdinalIgnoreCase), "8.3 path should normalize to long path, got " + normShort);
+                }
+                else
+                {
+                    Console.WriteLine("  (8.3 short names unavailable on this volume; short-path check skipped)");
+                }
+
+                TestUtil.Assert(!BootDirectoryManager.IsDeletableBootDirectory(good + "\\", out _, out _) ||
+                    BootDirectoryManager.IsDeletableBootDirectory(good, out _, out _), "Trailing slash input is trimmed, never yields trailing slash");
+
+                var badName = Path.Combine(root, "cualink-boot-xyz");
+                Directory.CreateDirectory(badName);
+                TestUtil.Assert(!BootDirectoryManager.IsDeletableBootDirectory(badName, out _, out _), "Bad folder name rejected");
+
+                var noMarker = NewBootDir(root, marker: false);
+                TestUtil.Assert(!BootDirectoryManager.IsDeletableBootDirectory(noMarker, out _, out _), "Missing marker rejected");
+
+                var mismatch = NewBootDir(root);
+                File.WriteAllText(Path.Combine(mismatch, BootDirectoryManager.MarkerFileName), "0000000000000000", Encoding.ASCII);
+                TestUtil.Assert(!BootDirectoryManager.IsDeletableBootDirectory(mismatch, out _, out _), "Marker mismatch rejected");
+
+                var extraFile = NewBootDir(root);
+                File.WriteAllText(Path.Combine(extraFile, "notes.txt"), "user data");
+                TestUtil.Assert(!BootDirectoryManager.IsDeletableBootDirectory(extraFile, out _, out _), "Unexpected file rejected");
+
+                var extraDir = NewBootDir(root);
+                Directory.CreateDirectory(Path.Combine(extraDir, "Documents"));
+                TestUtil.Assert(!BootDirectoryManager.IsDeletableBootDirectory(extraDir, out _, out _), "Unexpected directory rejected");
+
+                var target = TestUtil.CreateTempDir();
+                try
+                {
+                    var junctionInside = NewBootDir(root);
+                    var j1 = Path.Combine(junctionInside, RuntimeDirectoryManager.DirectoryPrefix + "j");
+                    TestUtil.Assert(CreateJunction(j1, target), "mklink /J failed");
+                    TestUtil.Assert(!BootDirectoryManager.IsDeletableBootDirectory(junctionInside, out _, out _), "Junction entry rejected");
+
+                    var jTarget = NewBootDir(target);
+                    var junctionBoot = Path.Combine(root, Path.GetFileName(jTarget));
+                    TestUtil.Assert(CreateJunction(junctionBoot, jTarget), "mklink /J failed");
+                    TestUtil.Assert(!BootDirectoryManager.IsDeletableBootDirectory(junctionBoot, out _, out _), "Junction boot folder rejected");
+                    Directory.Delete(junctionBoot);
+                    Directory.Delete(j1);
+                }
+                finally
+                {
+                    CuaLinkUtil.TryDeleteDirectoryForcefully(target, out _);
+                }
+
+                var metaRoot = Path.Combine(root, "a&b");
+                Directory.CreateDirectory(metaRoot);
+                var meta = NewBootDir(metaRoot);
+                TestUtil.Assert(!BootDirectoryManager.IsDeletableBootDirectory(meta, out _, out string mr) && mr.Contains("metacharacters"), "Shell metacharacter path rejected");
+                var pctRoot = Path.Combine(root, "x%TEMP%");
+                Directory.CreateDirectory(pctRoot);
+                TestUtil.Assert(!BootDirectoryManager.IsDeletableBootDirectory(NewBootDir(pctRoot), out _, out _), "% path rejected");
+            }
+            finally
+            {
+                CuaLinkUtil.TryDeleteDirectoryForcefully(Path.GetDirectoryName(root), out _);
+            }
+        }
+
+        private static bool CreateJunction(string link, string target)
+        {
+            var psi = new ProcessStartInfo("cmd.exe", "/d /c mklink /J \"" + link + "\" \"" + target + "\"")
+            {
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true
+            };
+            using (var p = Process.Start(psi))
+            {
+                p.StandardOutput.ReadToEnd();
+                p.StandardError.ReadToEnd();
+                p.WaitForExit(5000);
+                return p.ExitCode == 0 && Directory.Exists(link);
+            }
+        }
+
+        // ---------- §8-11 ----------
+
+        private static void Bootstrap_StaleCleanup_RemovesOnlyStale()
+        {
+            var root = TestUtil.CreateTempDir();
+            FileStream held = null;
+            try
+            {
+                var self = NewBootDir(root);
+                File.WriteAllBytes(Path.Combine(self, BootDirectoryManager.LockFileName), new byte[0]);
+
+                var released = NewBootDir(root);
+                File.WriteAllBytes(Path.Combine(released, BootDirectoryManager.LockFileName), new byte[0]);
+                File.WriteAllBytes(Path.Combine(released, "cua-driver.exe"), new byte[8]);
+
+                var locked = NewBootDir(root);
+                held = BootDirectoryManager.AcquireLock(locked);
+
+                var oldNoLock = NewBootDir(root);
+                Directory.SetCreationTimeUtc(oldNoLock, DateTime.UtcNow.AddMinutes(-11));
+
+                var newNoLock = NewBootDir(root);
+
+                var unsafeOld = NewBootDir(root);
+                File.WriteAllText(Path.Combine(unsafeOld, "user.txt"), "keep");
+                Directory.SetCreationTimeUtc(unsafeOld, DateTime.UtcNow.AddMinutes(-60));
+
+                int removed = BootDirectoryManager.CleanupStaleDirectories(new[] { root, root + "\\" }, self, DateTime.UtcNow, null);
+
+                TestUtil.Assert(removed == 2, "Expected 2 removals, got " + removed);
+                TestUtil.Assert(!Directory.Exists(released), "Released-lock folder should be removed");
+                TestUtil.Assert(!Directory.Exists(oldNoLock), "Old lockless folder should be removed");
+                TestUtil.Assert(Directory.Exists(locked), "Locked folder must remain");
+                TestUtil.Assert(Directory.Exists(newNoLock), "Recent lockless folder must remain");
+                TestUtil.Assert(Directory.Exists(self), "Self folder must remain");
+                TestUtil.Assert(Directory.Exists(unsafeOld), "Folder failing the guard must remain");
+            }
+            finally
+            {
+                held?.Dispose();
+                CuaLinkUtil.TryDeleteDirectoryForcefully(root, out _);
+            }
+        }
+
+        // ---------- §8-12 ----------
+
+        private static void Bootstrap_ClientCli_EphemeralCombinations()
+        {
+            var fp = TestUtil.TestCertSha256;
+            var full = new[] { "--ephemeral", "--host", "10.0.0.1", "--tunnel-port", "9000", "--cert-sha256", fp, "--bootstrap-pin", "123456" };
+            TestUtil.Assert(ClientCliOptions.TryParse(full, "C:\\x", out ClientCliOptions ok, out string err), "Full ephemeral args should parse: " + err);
+            TestUtil.Assert(ok.Ephemeral && ok.BootstrapPin == "123456", "Ephemeral flags");
+            TestUtil.Assert(ClientCliOptions.TryParse(full.Concat(new[] { "--driver-port", "8181", "--debug" }).ToArray(), "C:\\x", out _, out err), "--driver-port/--debug allowed: " + err);
+
+            Action<string[], string> expectFail = (args, why) =>
+                TestUtil.Assert(!ClientCliOptions.TryParse(args, "C:\\x", out _, out _), why);
+
+            for (int drop = 1; drop < full.Length; drop += 2)
+            {
+                var args = full.Where((_, i) => i != drop && i != drop + 1).ToArray();
+                expectFail(args, "Missing " + full[drop] + " should fail");
+            }
+            expectFail(full.Concat(new[] { "-c", "C:\\x\\cualink.ini" }).ToArray(), "--ephemeral + -c should fail");
+            expectFail(full.Concat(new[] { "--config", "C:\\x\\cualink.ini" }).ToArray(), "--ephemeral + --config should fail");
+            expectFail(full.Concat(new[] { "--token", CuaLinkUtil.GenerateToken() }).ToArray(), "--ephemeral + --token should fail");
+            expectFail(full.Concat(new[] { "--tunnel-token", CuaLinkUtil.GenerateToken() }).ToArray(), "--ephemeral + --tunnel-token should fail");
+            expectFail(new[] { "--ephemeral", "--host", "h", "--tunnel-port", "9000", "--cert-sha256", fp, "--bootstrap-pin", "12a456" }, "Non-digit PIN should fail");
+            expectFail(new[] { "--ephemeral", "--host", "h", "--tunnel-port", "9000", "--cert-sha256", "abc", "--bootstrap-pin", "123456" }, "Bad fingerprint should fail");
+            expectFail(new[] { "--bootstrap-pin", "123456" }, "--bootstrap-pin without --ephemeral should fail");
+        }
+
+        private static void Bootstrap_ClientCli_EphemeralConfigMerge()
+        {
+            var fp = TestUtil.TestCertSha256;
+            ClientCliOptions.TryParse(new[] { "--ephemeral", "--host", "10.9.8.7", "--tunnel-port", "9100", "--cert-sha256", fp, "--bootstrap-pin", "123456", "--driver-port", "8181" },
+                "C:\\x", out ClientCliOptions o, out _);
+            var fetched = new CuaLinkConfig
+            {
+                HostAddress = "other-name",
+                TunnelPort = 9000,
+                Token = CuaLinkUtil.GenerateToken(),
+                TunnelToken = CuaLinkUtil.GenerateToken(),
+                HostCertSha256 = fp
+            };
+            TestUtil.Assert(o.TryBuildEphemeralConfig(fetched, out CuaLinkConfig c, out string err), "Merge should succeed: " + err);
+            TestUtil.Assert(c.HostAddress == "10.9.8.7" && c.TunnelPort == 9100 && c.LocalDriverPort == 8181, "CLI values override fetched host/port");
+
+            var mismatched = new CuaLinkConfig { Token = fetched.Token, TunnelToken = fetched.TunnelToken, HostCertSha256 = new string('a', 64) };
+            TestUtil.Assert(!o.TryBuildEphemeralConfig(mismatched, out _, out _), "Fingerprint mismatch should fail");
+
+            var noToken = new CuaLinkConfig { Token = "", TunnelToken = fetched.TunnelToken, HostCertSha256 = fp };
+            TestUtil.Assert(!o.TryBuildEphemeralConfig(noToken, out _, out _), "Missing Token should fail validation");
+        }
+
+        // ---------- §8-13 ----------
+
+        private static void Bootstrap_Scope_SelfDeleteUsesLauncher_AndRebootOnSessionEnd()
+        {
+            var origLauncher = BootDirectoryManager.SelfDeleteLauncher;
+            var origReboot = BootDirectoryManager.RebootDeleteRegistrar;
+            var root = TestUtil.CreateTempDir();
+            try
+            {
+                var launched = new List<string>();
+                var rebooted = new List<string>();
+                BootDirectoryManager.SelfDeleteLauncher = d => { launched.Add(d); return true; };
+                BootDirectoryManager.RebootDeleteRegistrar = d => { rebooted.Add(d); return true; };
+
+                var dir = NewBootDir(root);
+                var scope = EphemeralBootScope.Begin(dir, null);
+                TestUtil.Assert(scope.IsEligible, "Scope should be eligible: " + scope.IneligibleReason);
+                TestUtil.Assert(File.Exists(Path.Combine(dir, BootDirectoryManager.LockFileName)), ".bootlock should be created");
+                TestUtil.AssertThrows<IOException>(() => BootDirectoryManager.AcquireLock(dir).Dispose(), ".bootlock should be held exclusively");
+                scope.Complete(false);
+                scope.Complete(false);
+                TestUtil.Assert(launched.Count == 1 && string.Equals(launched[0], dir, StringComparison.OrdinalIgnoreCase), "Launcher called exactly once with the folder");
+                TestUtil.Assert(rebooted.Count == 0, "Normal exit must not register delete-on-reboot");
+                BootDirectoryManager.AcquireLock(dir).Dispose();
+
+                launched.Clear();
+                var dir2 = NewBootDir(root);
+                EphemeralBootScope.Begin(dir2, null).Complete(true);
+                TestUtil.Assert(launched.Count == 0 && rebooted.Count == 1, "Session end uses delete-on-reboot only");
+
+                rebooted.Clear();
+                BootDirectoryManager.SelfDeleteLauncher = d => false;
+                var dir3 = NewBootDir(root);
+                EphemeralBootScope.Begin(dir3, null).Complete(false);
+                TestUtil.Assert(rebooted.Count == 1, "Helper start failure falls back to delete-on-reboot");
+
+                rebooted.Clear();
+                var notBoot = Path.Combine(root, "plain-folder");
+                Directory.CreateDirectory(notBoot);
+                var s4 = EphemeralBootScope.Begin(notBoot, null);
+                TestUtil.Assert(!s4.IsEligible, "Non-boot folder is not eligible");
+                s4.Complete(false);
+                TestUtil.Assert(rebooted.Count == 0 && Directory.Exists(notBoot), "Non-boot folder untouched");
+            }
+            finally
+            {
+                BootDirectoryManager.SelfDeleteLauncher = origLauncher;
+                BootDirectoryManager.RebootDeleteRegistrar = origReboot;
+                CuaLinkUtil.TryDeleteDirectoryForcefully(root, out _);
+            }
+        }
+
+        private static void Bootstrap_DeleteCommandLine_Shape()
+        {
+            var cmd = BootDirectoryManager.BuildDeleteCommandLine(@"C:\Temp\cualink-boot-0123456789abcdef");
+            TestUtil.Assert(cmd.Contains("rmdir /s /q \"C:\\Temp\\cualink-boot-0123456789abcdef\""), "rmdir quoted path");
+            TestUtil.Assert(cmd.Contains("(1,1,15)"), "15 retries");
+            TestUtil.Assert(cmd.Contains("ping -n 2 127.0.0.1 >nul"), "ping wait");
+            TestUtil.Assert(!cmd.Contains("timeout"), "No timeout command");
+        }
+
+        private static string FindClientExe()
+        {
+            var baseDir = AppDomain.CurrentDomain.BaseDirectory.TrimEnd('\\');
+            var config = Path.GetFileName(baseDir);
+            var candidate = Path.GetFullPath(Path.Combine(baseDir, "..", "..", "..", "CuaLinkClient", "bin", config, "CuaLinkClient.exe"));
+            if (!File.Exists(candidate))
+                throw new FileNotFoundException("Build CuaLinkClient first: " + candidate);
+            return candidate;
+        }
+
+        private static string PrepareBootClient(string root, bool withDriver)
+        {
+            var dir = NewBootDir(root);
+            File.Copy(FindClientExe(), Path.Combine(dir, "CuaLinkClient.exe"));
+            if (withDriver) File.WriteAllBytes(Path.Combine(dir, "cua-driver.exe"), new byte[16]);
+            return dir;
+        }
+
+        private static async Task<int> RunEphemeralClientAsync(string bootDir, int port, string pin, int? driverPort, StringBuilder output)
+        {
+            var args = "--ephemeral --host 127.0.0.1 --tunnel-port " + port + " --cert-sha256 " + TestUtil.TestCertSha256 + " --bootstrap-pin " + pin;
+            if (driverPort.HasValue) args += " --driver-port " + driverPort.Value;
+            var psi = new ProcessStartInfo(Path.Combine(bootDir, "CuaLinkClient.exe"), args)
+            {
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                WorkingDirectory = Environment.SystemDirectory
+            };
+            // The client manifest requires elevation; run it as invoker for tests.
+            psi.EnvironmentVariables["__COMPAT_LAYER"] = "RunAsInvoker";
+            using (var p = new Process { StartInfo = psi })
+            {
+                p.OutputDataReceived += (s, e) => { if (e.Data != null) lock (output) output.AppendLine(e.Data); };
+                p.ErrorDataReceived += (s, e) => { if (e.Data != null) lock (output) output.AppendLine(e.Data); };
+                p.Start();
+                p.BeginOutputReadLine();
+                p.BeginErrorReadLine();
+                var exited = await Task.Run(() => p.WaitForExit(12000));
+                if (!exited)
+                {
+                    try { p.Kill(); } catch { }
+                    throw new TimeoutException("Ephemeral client did not exit");
+                }
+                return p.ExitCode;
+            }
+        }
+
+        private static async Task AssertEphemeralSelfDeletes(string bootDir, int exitCode, StringBuilder output, string expectInOutput)
+        {
+            TestUtil.Assert(exitCode == 1, "Expected exit code 1, got " + exitCode + "\n" + output);
+            if (expectInOutput != null)
+                TestUtil.Assert(output.ToString().Contains(expectInOutput), "Expected '" + expectInOutput + "' in output:\n" + output);
+            await TestUtil.WaitUntilAsync(() => !Directory.Exists(bootDir), 6000, "bootstrap folder self-delete");
+        }
+
+        private static async Task Bootstrap_EphemeralClient_ConfigFetchFailure_SelfDeletes()
+        {
+            var root = TestUtil.CreateTempDir();
+            try
+            {
+                var dir = PrepareBootClient(root, withDriver: true);
+                var output = new StringBuilder();
+                int code = await RunEphemeralClientAsync(dir, GetFreePort(), "123456", null, output);
+                await AssertEphemeralSelfDeletes(dir, code, output, "Error:");
+            }
+            finally
+            {
+                CuaLinkUtil.TryDeleteDirectoryForcefully(root, out _);
+            }
+        }
+
+        private static async Task Bootstrap_EphemeralClient_DriverMissing_SelfDeletes()
+        {
+            var root = TestUtil.CreateTempDir();
+            try
+            {
+                using (var f = StartFixture())
+                {
+                    var dir = PrepareBootClient(root, withDriver: false);
+                    var output = new StringBuilder();
+                    int code = await RunEphemeralClientAsync(dir, f.Port, f.Service.Pin, null, output);
+                    TestUtil.Assert(f.Service.ConfigDelivered, "Config should have been fetched before the driver check");
+                    await AssertEphemeralSelfDeletes(dir, code, output, "cua-driver.exe not found");
+                    TestUtil.Assert(!output.ToString().Contains(f.Config.Token), "Token must not be logged");
+                }
+            }
+            finally
+            {
+                CuaLinkUtil.TryDeleteDirectoryForcefully(root, out _);
+            }
+        }
+
+        private static async Task Bootstrap_EphemeralClient_PortInUse_SelfDeletes()
+        {
+            var root = TestUtil.CreateTempDir();
+            var busy = new TcpListener(IPAddress.Loopback, 0);
+            busy.Start();
+            try
+            {
+                using (var f = StartFixture())
+                {
+                    var dir = PrepareBootClient(root, withDriver: true);
+                    var output = new StringBuilder();
+                    int code = await RunEphemeralClientAsync(dir, f.Port, f.Service.Pin, ((IPEndPoint)busy.LocalEndpoint).Port, output);
+                    await AssertEphemeralSelfDeletes(dir, code, output, "already in use");
+                }
+            }
+            finally
+            {
+                busy.Stop();
+                CuaLinkUtil.TryDeleteDirectoryForcefully(root, out _);
+            }
+        }
+
+        // ---------- §8-14 ----------
+
+        private static async Task<string> RunStage1Async(int port, string pin, string tempDir)
+        {
+            var oneLiner = BootstrapService.BuildOneLiner("127.0.0.1", port, pin);
+            var psi = new ProcessStartInfo(
+                Path.Combine(Environment.SystemDirectory, "WindowsPowerShell", "v1.0", "powershell.exe"),
+                "-NoProfile -NonInteractive -ExecutionPolicy Bypass -Command \"" + oneLiner + "\"")
+            {
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                RedirectStandardInput = true
+            };
+            // A pwsh 7 parent leaks its PSModulePath, which makes Windows PowerShell 5.1 hang at startup.
+            psi.EnvironmentVariables.Remove("PSModulePath");
+            psi.EnvironmentVariables["TEMP"] = tempDir;
+            psi.EnvironmentVariables["TMP"] = tempDir;
+            using (var p = Process.Start(psi))
+            {
+                p.StandardInput.Close();
+                var outTask = p.StandardOutput.ReadToEndAsync();
+                var errTask = p.StandardError.ReadToEndAsync();
+                var exited = await Task.Run(() => p.WaitForExit(13000));
+                if (!exited)
+                {
+                    try { p.Kill(); } catch { }
+                    string partial = "";
+                    try { partial = await outTask + await errTask; } catch { }
+                    throw new TimeoutException("powershell.exe did not exit. Output:\n" + partial);
+                }
+                return await outTask + await errTask;
+            }
+        }
+
+        private static async Task Bootstrap_Stage1Script_PowerShell_DownloadsVerifiesExtracts()
+        {
+            var temp = TestUtil.CreateTempDir();
+            try
+            {
+                using (var f = StartFixture())
+                {
+                    f.Service.LaunchCommandOverride = "[IO.File]::WriteAllText((Join-Path $dir 'launched.txt'),($al -join ' '))";
+                    var output = await RunStage1Async(f.Port, f.Service.Pin, temp);
+
+                    var dirs = Directory.GetDirectories(temp, "cualink-boot-*");
+                    TestUtil.Assert(dirs.Length == 1, "Expected one extracted folder. Output:\n" + output);
+                    var dir = dirs[0];
+                    var id = Path.GetFileName(dir).Substring(BootDirectoryManager.DirectoryPrefix.Length);
+                    TestUtil.Assert(System.Text.RegularExpressions.Regex.IsMatch(id, "^[0-9a-f]{16}$"), "Folder id should be 16 hex: " + id);
+                    TestUtil.Assert(File.ReadAllText(Path.Combine(dir, BootDirectoryManager.MarkerFileName)) == id, "Marker content");
+                    TestUtil.Assert(!File.Exists(Path.Combine(dir, "bundle.zip")), "bundle.zip should be removed after extraction");
+                    TestUtil.Assert(!File.Exists(Path.Combine(dir, CuaLinkConfig.ConfigFileName)), "cualink.ini must never be written");
+                    foreach (var name in BootstrapService.BundleFileNames)
+                    {
+                        var extracted = Path.Combine(dir, name);
+                        TestUtil.Assert(File.Exists(extracted), "Missing extracted " + name);
+                        TestUtil.Assert(File.ReadAllBytes(extracted).SequenceEqual(File.ReadAllBytes(Path.Combine(f.BundleDir, name))), "Extracted file differs: " + name);
+                    }
+                    var launched = File.ReadAllText(Path.Combine(dir, "launched.txt"));
+                    var expectedArgs = "--ephemeral --host 127.0.0.1 --tunnel-port " + f.Port + " --cert-sha256 " + TestUtil.TestCertSha256 + " --bootstrap-pin " + f.Service.Pin;
+                    TestUtil.Assert(launched == expectedArgs, "Launch args mismatch: " + launched);
+                    TestUtil.Assert(!f.Service.ConfigDelivered, "Stage 1 script must not fetch the config");
+                }
+            }
+            finally
+            {
+                CuaLinkUtil.TryDeleteDirectoryForcefully(temp, out _);
+            }
+        }
+
+        private static async Task Bootstrap_Stage1Script_PowerShell_RollsBackOnLaunchFailure()
+        {
+            var temp = TestUtil.CreateTempDir();
+            try
+            {
+                using (var f = StartFixture())
+                {
+                    f.Service.LaunchCommandOverride = "throw 'simulated UAC cancel'";
+                    var output = await RunStage1Async(f.Port, f.Service.Pin, temp);
+                    TestUtil.Assert(output.Contains("simulated UAC cancel"), "Error should be shown. Output:\n" + output);
+                    TestUtil.Assert(Directory.GetDirectories(temp, "cualink-boot-*").Length == 0, "Folder should be rolled back");
+
+                    // Wrong certificate pin: Stage 2 must fail and roll back.
+                    int otherPort = GetFreePort();
+                    var otherCfg = new CuaLinkConfig
+                    {
+                        HostAddress = "127.0.0.1",
+                        TunnelPort = otherPort,
+                        Token = CuaLinkUtil.GenerateToken(),
+                        TunnelToken = CuaLinkUtil.GenerateToken(),
+                        HostCertSha256 = TestUtil.TestCertSha256
+                    };
+                    // The script pins TestCertSha256, but this server presents a different certificate.
+                    var otherSvc = BootstrapService.Create(f.BundleDir, otherCfg, TestUtil.TestCertSha256, null);
+                    otherSvc.LaunchCommandOverride = "[IO.File]::WriteAllText((Join-Path $dir 'launched.txt'),'x')";
+                    using (var other = new ReverseTunnelServer(otherPort, 0, otherCfg.TunnelToken, TunnelTls.CreateEphemeralTestCertificate(out _), null, null, bootstrap: otherSvc))
+                    {
+                        other.Start();
+                        var out2 = await RunStage1Async(otherPort, otherSvc.Pin, temp);
+                        TestUtil.Assert(out2.Contains("Error"), "Pin mismatch should show an error. Output:\n" + out2);
+                        TestUtil.Assert(Directory.GetDirectories(temp, "cualink-boot-*").Length == 0, "Folder should be rolled back after pin mismatch");
+                    }
+                }
+            }
+            finally
+            {
+                CuaLinkUtil.TryDeleteDirectoryForcefully(temp, out _);
+            }
+        }
+    }
+}

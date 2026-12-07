@@ -19,6 +19,7 @@ namespace CuaLinkHost
         public bool RegenToken { get; private set; }
         public bool RegenCert { get; private set; }
         public bool Debug { get; private set; }
+        public bool Bootstrap { get; private set; }
         public bool ShowHelp { get; private set; }
         public bool ShowVersion { get; private set; }
 
@@ -112,6 +113,10 @@ namespace CuaLinkHost
                     case "--regen-cert":
                         options.RegenCert = true;
                         break;
+                    case "-b":
+                    case "--bootstrap":
+                        options.Bootstrap = true;
+                        break;
                     case "-d":
                     case "--debug":
                         options.Debug = true;
@@ -125,6 +130,12 @@ namespace CuaLinkHost
             if ((options.RegenToken || options.RegenCert) && options.Command != "init")
             {
                 error = "--regen-token and --regen-cert can only be used with the 'init' command.";
+                return false;
+            }
+
+            if (options.Bootstrap && options.Command != "run")
+            {
+                error = "--bootstrap can only be used with the 'run' command.";
                 return false;
             }
 

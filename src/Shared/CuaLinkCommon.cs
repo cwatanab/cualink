@@ -121,11 +121,6 @@ namespace CuaLink.Shared
 
             try
             {
-                var cfg = new CuaLinkConfig();
-                bool inTargetSection = true;
-                bool sawTargetSection = false;
-                bool sawKnownKey = false;
-
                 using (var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read))
                 {
                     fileLength = fs.Length;
@@ -137,74 +132,9 @@ namespace CuaLink.Shared
 
                     using (var reader = new StreamReader(fs, Encoding.UTF8, detectEncodingFromByteOrderMarks: true))
                     {
-                        string rawLine;
-                        while ((rawLine = reader.ReadLine()) != null)
-                        {
-                            if (string.IsNullOrWhiteSpace(rawLine)) continue;
-                            var trimmed = rawLine.Trim();
-                            if (trimmed.Length == 0 || trimmed[0] == ';' || trimmed[0] == '#')
-                                continue;
-
-                            if (trimmed[0] == '[' && trimmed[trimmed.Length - 1] == ']')
-                            {
-                                var section = trimmed.Substring(1, trimmed.Length - 2).Trim();
-                                inTargetSection = string.Equals(section, SectionName, StringComparison.OrdinalIgnoreCase);
-                                if (inTargetSection)
-                                    sawTargetSection = true;
-                                continue;
-                            }
-
-                            if (!inTargetSection) continue;
-
-                            var eq = trimmed.IndexOf('=');
-                            if (eq <= 0) continue;
-
-                            var key = trimmed.Substring(0, eq).Trim();
-                            if (key.Length == 0) continue;
-                            var val = trimmed.Substring(eq + 1).Trim();
-
-                            if (string.Equals(key, "HostAddress", StringComparison.OrdinalIgnoreCase))
-                            {
-                                cfg.HostAddress = val;
-                                sawKnownKey = true;
-                            }
-                            else if (string.Equals(key, "TunnelPort", StringComparison.OrdinalIgnoreCase))
-                            {
-                                sawKnownKey = true;
-                                cfg.TunnelPort = ParsePortSetting("TunnelPort", val, DefaultTunnelPort, warnings);
-                            }
-                            else if (string.Equals(key, "McpForwardPort", StringComparison.OrdinalIgnoreCase))
-                            {
-                                sawKnownKey = true;
-                                cfg.McpForwardPort = ParsePortSetting("McpForwardPort", val, DefaultMcpForwardPort, warnings);
-                            }
-                            else if (string.Equals(key, "LocalDriverPort", StringComparison.OrdinalIgnoreCase))
-                            {
-                                sawKnownKey = true;
-                                cfg.LocalDriverPort = ParsePortSetting("LocalDriverPort", val, DefaultLocalDriverPort, warnings);
-                            }
-                            else if (string.Equals(key, "Token", StringComparison.OrdinalIgnoreCase))
-                            {
-                                cfg.Token = val;
-                                sawKnownKey = true;
-                            }
-                            else if (string.Equals(key, "TunnelToken", StringComparison.OrdinalIgnoreCase))
-                            {
-                                cfg.TunnelToken = val;
-                                sawKnownKey = true;
-                            }
-                            else if (string.Equals(key, "HostCertSha256", StringComparison.OrdinalIgnoreCase))
-                            {
-                                cfg.HostCertSha256 = val;
-                                sawKnownKey = true;
-                            }
-                        }
+                        config = ParseFrom(reader, warnings, out hasRecognizedContent);
                     }
                 }
-
-                hasRecognizedContent = sawTargetSection || sawKnownKey;
-                cfg.Normalize();
-                config = cfg;
                 return true;
             }
             catch (FileNotFoundException)
@@ -216,6 +146,112 @@ namespace CuaLink.Shared
                 error = ex.Message;
                 return false;
             }
+        }
+
+        public static bool TryParseText(string text, out CuaLinkConfig config, out string error)
+        {
+            return TryParseText(text, out config, out error, out _, out _);
+        }
+
+        public static bool TryParseText(string text, out CuaLinkConfig config, out string error, out List<string> warnings, out bool hasRecognizedContent)
+        {
+            config = new CuaLinkConfig();
+            error = null;
+            warnings = new List<string>();
+            hasRecognizedContent = false;
+            if (text == null)
+            {
+                error = "Config text is empty.";
+                return false;
+            }
+            if (text.Length > MaxConfigFileBytes)
+            {
+                error = "Config text exceeds maximum allowed size (" + MaxConfigFileBytes.ToString(CultureInfo.InvariantCulture) + " bytes).";
+                return false;
+            }
+            if (text.Length > 0 && text[0] == '\uFEFF')
+                text = text.Substring(1);
+
+            using (var reader = new StringReader(text))
+            {
+                config = ParseFrom(reader, warnings, out hasRecognizedContent);
+            }
+            return true;
+        }
+
+        private static CuaLinkConfig ParseFrom(TextReader reader, List<string> warnings, out bool hasRecognizedContent)
+        {
+            var cfg = new CuaLinkConfig();
+            bool inTargetSection = true;
+            bool sawTargetSection = false;
+            bool sawKnownKey = false;
+
+            string rawLine;
+            while ((rawLine = reader.ReadLine()) != null)
+            {
+                if (string.IsNullOrWhiteSpace(rawLine)) continue;
+                var trimmed = rawLine.Trim();
+                if (trimmed.Length == 0 || trimmed[0] == ';' || trimmed[0] == '#')
+                    continue;
+
+                if (trimmed[0] == '[' && trimmed[trimmed.Length - 1] == ']')
+                {
+                    var section = trimmed.Substring(1, trimmed.Length - 2).Trim();
+                    inTargetSection = string.Equals(section, SectionName, StringComparison.OrdinalIgnoreCase);
+                    if (inTargetSection)
+                        sawTargetSection = true;
+                    continue;
+                }
+
+                if (!inTargetSection) continue;
+
+                var eq = trimmed.IndexOf('=');
+                if (eq <= 0) continue;
+
+                var key = trimmed.Substring(0, eq).Trim();
+                if (key.Length == 0) continue;
+                var val = trimmed.Substring(eq + 1).Trim();
+
+                if (string.Equals(key, "HostAddress", StringComparison.OrdinalIgnoreCase))
+                {
+                    cfg.HostAddress = val;
+                    sawKnownKey = true;
+                }
+                else if (string.Equals(key, "TunnelPort", StringComparison.OrdinalIgnoreCase))
+                {
+                    sawKnownKey = true;
+                    cfg.TunnelPort = ParsePortSetting("TunnelPort", val, DefaultTunnelPort, warnings);
+                }
+                else if (string.Equals(key, "McpForwardPort", StringComparison.OrdinalIgnoreCase))
+                {
+                    sawKnownKey = true;
+                    cfg.McpForwardPort = ParsePortSetting("McpForwardPort", val, DefaultMcpForwardPort, warnings);
+                }
+                else if (string.Equals(key, "LocalDriverPort", StringComparison.OrdinalIgnoreCase))
+                {
+                    sawKnownKey = true;
+                    cfg.LocalDriverPort = ParsePortSetting("LocalDriverPort", val, DefaultLocalDriverPort, warnings);
+                }
+                else if (string.Equals(key, "Token", StringComparison.OrdinalIgnoreCase))
+                {
+                    cfg.Token = val;
+                    sawKnownKey = true;
+                }
+                else if (string.Equals(key, "TunnelToken", StringComparison.OrdinalIgnoreCase))
+                {
+                    cfg.TunnelToken = val;
+                    sawKnownKey = true;
+                }
+                else if (string.Equals(key, "HostCertSha256", StringComparison.OrdinalIgnoreCase))
+                {
+                    cfg.HostCertSha256 = val;
+                    sawKnownKey = true;
+                }
+            }
+
+            hasRecognizedContent = sawTargetSection || sawKnownKey;
+            cfg.Normalize();
+            return cfg;
         }
 
         private static int ParsePortSetting(string keyName, string val, int defaultPort, List<string> warnings)
@@ -235,6 +271,11 @@ namespace CuaLink.Shared
 
         public void Save(string path)
         {
+            CuaLinkUtil.WriteAllTextAtomic(path, Serialize());
+        }
+
+        public string Serialize()
+        {
             Normalize();
             var sb = new StringBuilder();
             sb.AppendLine("[" + SectionName + "]");
@@ -245,7 +286,7 @@ namespace CuaLink.Shared
             sb.AppendLine("Token=" + Token);
             sb.AppendLine("TunnelToken=" + TunnelToken);
             sb.AppendLine("HostCertSha256=" + HostCertSha256);
-            CuaLinkUtil.WriteAllTextAtomic(path, sb.ToString());
+            return sb.ToString();
         }
 
         public static string EscapeJson(string s)
@@ -800,8 +841,16 @@ namespace CuaLink.Shared
             try { _cleanupDone.Set(); } catch (ObjectDisposedException) { }
         }
 
+        private int _lastCtrlType = -1;
+
+        /// <summary>Last console control event received (-1 if none). 5 = logoff, 6 = shutdown.</summary>
+        public int LastCtrlType => Volatile.Read(ref _lastCtrlType);
+
+        public bool IsSessionEnding { get { int t = LastCtrlType; return t == 5 || t == 6; } }
+
         private bool HandleCtrl(uint ctrlType)
         {
+        Volatile.Write(ref _lastCtrlType, (int)ctrlType);
             if (Interlocked.Exchange(ref _triggered, 1) == 0)
             {
                 try { _onShutdown(); } catch { }

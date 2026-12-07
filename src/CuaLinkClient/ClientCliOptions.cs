@@ -15,6 +15,8 @@ namespace CuaLinkClient
         public string TunnelTokenOverride { get; private set; }
         public string HostCertSha256Override { get; private set; }
         public bool Debug { get; private set; }
+        public bool Ephemeral { get; private set; }
+        public string BootstrapPin { get; private set; }
         public bool ShowHelp { get; private set; }
         public bool ShowVersion { get; private set; }
 
@@ -71,6 +73,13 @@ namespace CuaLinkClient
                         if (!CliArgReader.TryReadNonEmptyValue(args, ref i, arg, out string fp, out error)) return false;
                         options.HostCertSha256Override = fp;
                         break;
+                    case "--ephemeral":
+                        options.Ephemeral = true;
+                        break;
+                    case "--bootstrap-pin":
+                        if (!CliArgReader.TryReadNonEmptyValue(args, ref i, arg, out string pin, out error)) return false;
+                        options.BootstrapPin = pin.Trim();
+                        break;
                     case "-d":
                     case "--debug":
                         options.Debug = true;
@@ -81,6 +90,28 @@ namespace CuaLinkClient
                 }
             }
 
+            return ValidateEphemeral(options, out error);
+        }
+
+        private static bool ValidateEphemeral(ClientCliOptions o, out string error)
+        {
+            error = null;
+            if (!o.Ephemeral)
+            {
+                if (o.BootstrapPin != null)
+                {
+                    error = "--bootstrap-pin requires --ephemeral.";
+                    return false;
+                }
+                return true;
+            }
+            if (o.ConfigPathExplicit) { error = "--ephemeral cannot be combined with -c/--config."; return false; }
+            if (o.TokenOverride != null) { error = "--ephemeral cannot be combined with --token."; return false; }
+            if (o.TunnelTokenOverride != null) { error = "--ephemeral cannot be combined with --tunnel-token."; return false; }
+            if (string.IsNullOrWhiteSpace(o.HostOverride)) { error = "--ephemeral requires --host."; return false; }
+            if (!o.TunnelPortOverride.HasValue) { error = "--ephemeral requires --tunnel-port."; return false; }
+            if (o.HostCertSha256Override == null || !TunnelTls.IsValidFingerprint(o.HostCertSha256Override)) { error = "--ephemeral requires a valid --cert-sha256."; return false; }
+            if (!BootstrapService.IsValidPin(o.BootstrapPin)) { error = "--ephemeral requires --bootstrap-pin <6 digits>."; return false; }
             return true;
         }
 
@@ -106,6 +137,26 @@ namespace CuaLinkClient
                     log("[WARN] " + warn);
             }
 
+            return ApplyOverridesAndValidate(cfg, out config, out error);
+        }
+
+        /// <summary>Ephemeral mode: applies CLI values to a config fetched from the host and validates it.</summary>
+        public bool TryBuildEphemeralConfig(CuaLinkConfig fetched, out CuaLinkConfig config, out string error)
+        {
+            config = fetched;
+            if (fetched == null) { error = "No config received."; return false; }
+            var expected = TunnelTls.NormalizeFingerprint(HostCertSha256Override);
+            if (!string.Equals(TunnelTls.NormalizeFingerprint(fetched.HostCertSha256), expected, StringComparison.Ordinal))
+            {
+                error = "HostCertSha256 in the received config does not match --cert-sha256.";
+                return false;
+            }
+            return ApplyOverridesAndValidate(fetched, out config, out error);
+        }
+
+        private bool ApplyOverridesAndValidate(CuaLinkConfig cfg, out CuaLinkConfig config, out string error)
+        {
+            error = null;
             if (!string.IsNullOrWhiteSpace(HostOverride)) cfg.HostAddress = HostOverride.Trim();
             if (TunnelPortOverride.HasValue) cfg.TunnelPort = TunnelPortOverride.Value;
             if (DriverPortOverride.HasValue) cfg.LocalDriverPort = DriverPortOverride.Value;

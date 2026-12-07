@@ -206,6 +206,7 @@ HostCertSha256=<64hex>
 - `--port <port>`: `fw add` / `fw remove` / `fw status` の対象ポート指定
 - `--regen-token`: `init` 時に `Token`・`TunnelToken` を再生成
 - `--regen-cert`: `init` 時に Host TLS 証明書（`cualink-host.pfx`）と `HostCertSha256` を再生成
+- `-b, --bootstrap`: `run` 時のみ指定可。`TunnelPort` で対象PC向けのブートストラップ配布（PowerShell ワンライナー）を有効化します（第7節「ブートストラップ配布」を参照）。`CuaLinkClient.exe`・`cua-driver.exe`・`cua-driver-uia.exe` が Host と同じフォルダに必要です。
 - `-d, --debug`: デバッグモードを有効化（ミリ秒時刻とトンネル転送イベント・MCP通信サマリをコンソールに出力）
 - `-v, --version`: バージョン番号を表示（例: `CuaLink Host 0.2.0`）
 - `-h, --help`: ヘルプを表示
@@ -226,6 +227,8 @@ HostCertSha256=<64hex>
 - `--token <token>`: MCP 用 `Token` を一時上書き
 - `--tunnel-token <token>`: トンネル用 `TunnelToken` を一時上書き
 - `--cert-sha256 <hex>`: ピン留めする `HostCertSha256` を一時上書き
+- `--ephemeral`: ブートストラップ用の一時モード。設定ファイルは使わず、Host の `GET /<PIN>/config` から TLS（証明書ピン留め）で取得した設定をメモリ上にだけ保持します。`--host`・`--tunnel-port`・`--cert-sha256`・`--bootstrap-pin` が必須で、`-c` / `--config`・`--token`・`--tunnel-token` とは併用できません。終了時に実行フォルダ（`cualink-boot-<16桁hex>`）を自己削除します。通常はワンライナーが自動で指定します。
+- `--bootstrap-pin <6桁>`: `--ephemeral` 専用。単独で指定するとエラーになります。
 - `-d, --debug`: デバッグモードを有効化（ミリ秒時刻とトンネル転送イベント・MCP通信サマリ・Keepalive RTTをコンソールに出力）
 - `-v, --version`: バージョン番号を表示（例: `CuaLink Client 0.2.0`）
 - `-h, --help`: ヘルプを表示
@@ -253,6 +256,37 @@ HostCertSha256=<64hex>
    - 基本操作ループ: `list_windows` / `launch_app` → `get_window_state` → `run_steps` → `verify_state`
    - 完了時は `end_session` を呼び出します。
 5. 終了: 対象PCの `CuaLinkClient` で `Ctrl+C` を押すかコンソールウィンドウを閉じると、`cua-driver.exe`・`cua-driver-uia.exe` と `.cualink-runtime-*` が自動で終了・削除されます。
+
+### ブートストラップ配布（USB を使わない導入）
+
+対象PCへファイルをコピーせずに、PowerShell のワンライナー1行で Client を導入・起動できます。詳細仕様は [docs/bootstrap-spec.md](docs/bootstrap-spec.md) を参照してください。
+
+> **前提（重要）**: 操作元PCと対象PCは、LAN ケーブル直結または信頼できる閉じたネットワークで接続してください。最初の Stage 1（平文 HTTP）は改ざんを技術的に防げません。共有 LAN や不特定多数が接続するネットワークでは使用しないでください。Host 起動時にも `[WARN]` で表示されます。
+
+1. 操作元PCで、Host と同じフォルダに `CuaLinkClient.exe`・`cua-driver.exe`・`cua-driver-uia.exe` を置きます。
+2. `.\CuaLinkHost.exe run -b` で起動します。6桁の PIN と、対象PCで実行するワンライナーがコンソールに表示されます（ローカルインターフェースごとの代替行も表示されます）。
+   ```powershell
+   $w=New-Object Net.WebClient;$w.Proxy=$null;iex $w.DownloadString('http://192.168.x.x:9000/123456')
+   ```
+3. 対象PCの PowerShell でワンライナーを実行し、UAC を承認します。スクリプトは次の順に処理します。
+   - `%TEMP%\cualink-boot-<16桁hex>` を作り、バンドル（3つの exe のみ）を TLS 1.2・証明書ピン留めでダウンロードします。
+   - SHA-256 を検証して展開し、`CuaLinkClient.exe --ephemeral ...` を管理者権限で起動します。
+   - 失敗時や UAC をキャンセルした場合は、作成したフォルダを削除します。
+4. Client は接続設定（トークン類）を TLS 経由で1回だけ取得し、メモリ上にだけ保持します。対象PCに `cualink.ini` は書き込まれません。
+5. 最初のトンネル認証が成功した時点で配布は自動停止し、以降の要求には `410 Gone` を返します。再配布するには Host を再起動してください（新しい PIN が発行されます）。
+6. Client を終了すると実行フォルダは自動で削除されます。サインアウトやシャットダウンで終了した場合は、次回再起動時に削除するよう予約します。削除し損ねたフォルダは、次回のブートストラップ起動時に安全確認をしてから削除します。
+
+保護の仕組みは次のとおりです。
+- PIN の誤りが5回に達すると配布をロックアウトし、以降はすべての要求に `403` を返します。PIN 形式でないパス（`/favicon.ico` など）には `404` を返し、誤り回数には数えません。
+- 同時に処理するブートストラップ接続は2本までです。トンネル接続はこの制限を受けません。
+- `/config` への2回目の要求には `410` を返します。Client がこの応答を受けると、傍受の可能性を示すメッセージ（`Connection settings were already retrieved by another client...`）を表示して終了します。この場合は Host を再起動し、信頼できるネットワークでやり直してください。
+
+次の環境では動作しません。
+- PowerShell が ConstrainedLanguage モードの環境（AppLocker / WDAC などで制限されている場合）
+- AMSI やウイルス対策ソフトが `iex` によるスクリプト実行をブロックする環境
+- `%TEMP%` からの実行ファイルの起動を禁止している環境
+
+> **注意**: `cua-driver-uia.exe` の UIAccess を有効にするには、通常は署名済みバイナリを保護された場所（`Program Files` など）から実行する必要があります。`%TEMP%` から実行すると UIAccess が有効にならず、UWP/WinUI3 アプリの操作やフォアグラウンド入力が制限されることがあります。その場合は通常の配布手順（USB など）を使ってください。
 
 ---
 

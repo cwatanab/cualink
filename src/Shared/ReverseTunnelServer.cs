@@ -25,6 +25,7 @@ namespace CuaLink.Shared
         private readonly int _authTimeoutMs;
         private readonly int _readIdleTimeoutMs;
         private readonly int _maxConcurrentStreams;
+        private readonly BootstrapService _bootstrap;
 
         private volatile TcpListener _controlListener;
         private volatile TcpListener _forwardListener;
@@ -66,7 +67,8 @@ namespace CuaLink.Shared
             int authTimeoutMs = TunnelProtocol.DefaultAuthTimeoutMs,
             int readIdleTimeoutMs = TunnelProtocol.DefaultReadIdleTimeoutMs,
             int maxConcurrentStreams = TunnelProtocol.MaxConcurrentStreams,
-            Action<string> debugLog = null)
+            Action<string> debugLog = null,
+            BootstrapService bootstrap = null)
         {
             if (controlPort < 0 || controlPort > 65535)
                 throw new ArgumentOutOfRangeException(nameof(controlPort), "Control port must be between 0 and 65535.");
@@ -99,6 +101,7 @@ namespace CuaLink.Shared
             _authTimeoutMs = authTimeoutMs;
             _readIdleTimeoutMs = readIdleTimeoutMs;
             _maxConcurrentStreams = maxConcurrentStreams;
+            _bootstrap = bootstrap;
         }
 
         public void Start()
@@ -184,8 +187,51 @@ namespace CuaLink.Shared
             try
             {
                 sessionCts = TunnelProtocol.CreateLinkedCtsSafe(serverCt);
-                var sslStream = await TunnelTls.AuthenticateServerAsync(client, _serverCertificate, _authTimeoutMs, sessionCts.Token).ConfigureAwait(false);
-                session = new TunnelSession(client, sslStream, sessionCts, maxConcurrentStreams: _maxConcurrentStreams, halfCloseIdleTimeoutMs: 350, requireActivation: true);
+                var bootstrap = _bootstrap;
+                System.IO.Stream controlStream;
+                if (bootstrap == null)
+                {
+                    controlStream = await TunnelTls.AuthenticateServerAsync(client, _serverCertificate, _authTimeoutMs, sessionCts.Token).ConfigureAwait(false);
+                }
+                else
+                {
+                    int first = PeekFirstByte(client, BootstrapService.PeekTimeoutMs);
+                    if (first == 'G')
+                    {
+                        Interlocked.Decrement(ref _pendingAuthCount);
+                        pendingAuthHeld = false;
+                        await RunBootstrapAsync(bootstrap, client, client.GetStream(), false, remoteEp, remoteIp, sessionCts.Token).ConfigureAwait(false);
+                        return;
+                    }
+                    if (first != 0x16)
+                        return;
+
+                    var ssl = await TunnelTls.AuthenticateServerAsync(client, _serverCertificate, _authTimeoutMs, sessionCts.Token).ConfigureAwait(false);
+                    var firstApp = new byte[1];
+                    int got = await TunnelProtocol.RunSocketIoWithTimeoutAsync(
+                        client, _authTimeoutMs, "TLS first byte read timed out", sessionCts.Token,
+                        token => ssl.ReadAsync(firstApp, 0, 1, token)).ConfigureAwait(false);
+                    if (got != 1)
+                    {
+                        try { ssl.Dispose(); } catch { }
+                        return;
+                    }
+                    var wrapped = new PrependByteStream(ssl, firstApp);
+                    if (firstApp[0] == 'G')
+                    {
+                        Interlocked.Decrement(ref _pendingAuthCount);
+                        pendingAuthHeld = false;
+                        await RunBootstrapAsync(bootstrap, client, wrapped, true, remoteEp, remoteIp, sessionCts.Token).ConfigureAwait(false);
+                        return;
+                    }
+                    if (firstApp[0] != (byte)TunnelFrameType.Auth)
+                    {
+                        try { wrapped.Dispose(); } catch { }
+                        return;
+                    }
+                    controlStream = wrapped;
+                }
+                session = new TunnelSession(client, controlStream, sessionCts, maxConcurrentStreams: _maxConcurrentStreams, halfCloseIdleTimeoutMs: 350, requireActivation: true);
 
                 var authFrame = await session.ReadFrameAsync(_authTimeoutMs, TunnelProtocol.MaxAuthPayloadBytes).ConfigureAwait(false);
                 bool authMatched = false;
@@ -219,6 +265,7 @@ namespace CuaLink.Shared
 
                 Interlocked.Decrement(ref _pendingAuthCount);
                 pendingAuthHeld = false;
+                bootstrap?.DisableAfterTunnelAuth();
 
                 if (!TryReserveSession(session, remoteEp, remoteIp, out string rejectReason, out replacedConnectedSession))
                 {
@@ -288,6 +335,43 @@ namespace CuaLink.Shared
                     Interlocked.Decrement(ref _pendingAuthCount);
                 }
                 if (sessionCts != null) { try { sessionCts.Dispose(); } catch { } }
+            }
+        }
+
+        /// <summary>Peeks the first byte without consuming it. Returns -1 on timeout, EOF or error.</summary>
+        private static int PeekFirstByte(TcpClient client, int timeoutMs)
+        {
+            try
+            {
+                var sock = client.Client;
+                if (!sock.Poll(timeoutMs * 1000, SelectMode.SelectRead))
+                    return -1;
+                var buf = new byte[1];
+                int n = sock.Receive(buf, 0, 1, SocketFlags.Peek);
+                return n == 1 ? buf[0] : -1;
+            }
+            catch
+            {
+                return -1;
+            }
+        }
+
+        private async Task RunBootstrapAsync(BootstrapService bootstrap, TcpClient client, System.IO.Stream stream, bool isTls, string remoteEp, IPAddress remoteIp, CancellationToken ct)
+        {
+            if (!bootstrap.TryEnterConnection())
+            {
+                _log("[WARN] Rejected bootstrap connection (too many bootstrap connections): " + remoteEp);
+                try { stream.Dispose(); } catch { }
+                TunnelProtocol.CloseQuietly(client);
+                return;
+            }
+            try
+            {
+                await bootstrap.HandleConnectionAsync(client, stream, isTls, remoteIp?.ToString() ?? remoteEp, ct).ConfigureAwait(false);
+            }
+            finally
+            {
+                bootstrap.ExitConnection();
             }
         }
 

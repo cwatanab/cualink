@@ -175,13 +175,27 @@ namespace CuaLink.Shared
             }
         }
 
-        internal static async Task<SslStream> AuthenticateServerAsync(
+        internal static Task<SslStream> AuthenticateServerAsync(
             TcpClient client,
             X509Certificate2 serverCert,
             int timeoutMs,
             CancellationToken ct)
         {
-            var ssl = new SslStream(client.GetStream(), leaveInnerStreamOpen: false);
+            return AuthenticateServerAsync(client, client.GetStream(), serverCert, timeoutMs, ct);
+        }
+
+        /// <summary>
+        /// Server handshake over an explicit inner stream; timeouts still close <paramref name="client"/>.
+        /// </summary>
+        internal static async Task<SslStream> AuthenticateServerAsync(
+            TcpClient client,
+            Stream innerStream,
+            X509Certificate2 serverCert,
+            int timeoutMs,
+            CancellationToken ct)
+        {
+            if (innerStream == null) throw new ArgumentNullException(nameof(innerStream));
+            var ssl = new SslStream(innerStream, leaveInnerStreamOpen: false);
             try
             {
                 await TunnelProtocol.RunSocketIoWithTimeoutAsync(

@@ -15,9 +15,37 @@ namespace CuaLinkClient
         private const int DriverReadyPollDelayMs = 400;
         private const int DriverPortProbeTimeoutMs = 300;
 
+        private const int BootstrapConfigTimeoutMs = 10000;
+
+        private static EphemeralBootScope _bootScope;
+        private static bool _sessionEnding;
+
         private static int Main(string[] args)
         {
             var baseDir = AppDomain.CurrentDomain.BaseDirectory;
+            bool ephemeralRequested = args != null && Array.IndexOf(args, "--ephemeral") >= 0;
+            try
+            {
+                if (ephemeralRequested)
+                    _bootScope = EphemeralBootScope.Begin(baseDir, CliLogger.Info);
+                return MainCore(args, baseDir);
+            }
+            finally
+            {
+                // Outermost: every exit path (argument errors, missing driver, config fetch failure...) removes the extracted folder.
+                CompleteBootScope();
+            }
+        }
+
+        private static void CompleteBootScope()
+        {
+            var scope = Interlocked.Exchange(ref _bootScope, null);
+            if (scope != null)
+                scope.Complete(Volatile.Read(ref _sessionEnding));
+        }
+
+        private static int MainCore(string[] args, string baseDir)
+        {
             if (!ClientCliOptions.TryParse(args, baseDir, out ClientCliOptions options, out string parseError))
             {
                 CliLogger.ErrorRaw(parseError);
@@ -42,14 +70,21 @@ namespace CuaLinkClient
                 CliLogger.UseMillisecondTimestamps = true;
             }
 
-            CliLogger.Info("CuaLink Client v" + CuaLinkUtil.GetAppVersion() + " started (" + options.ConfigPath + ")");
+            CliLogger.Info("CuaLink Client v" + CuaLinkUtil.GetAppVersion() + " started (" +
+                (options.Ephemeral ? "ephemeral" : options.ConfigPath) + ")");
 
             if (!CuaLinkUtil.IsAdministrator())
             {
                 CliLogger.Info("[WARN] Running without administrator privileges (UAC-elevated apps may not be controllable)");
             }
 
-            if (!options.TryLoadEffectiveConfig(out CuaLinkConfig config, out string configError, CliLogger.Info))
+            CuaLinkConfig config;
+            if (options.Ephemeral)
+            {
+                if (!TryFetchEphemeralConfig(options, out config))
+                    return 1;
+            }
+            else if (!options.TryLoadEffectiveConfig(out config, out string configError, CliLogger.Info))
             {
                 CliLogger.ErrorRaw("Error: " + configError);
                 CliLogger.ErrorRaw("Place " + CuaLinkConfig.ConfigFileName + " generated on the host PC at:");
@@ -66,6 +101,35 @@ namespace CuaLinkClient
             }
 
             return RunClientAsync(baseDir, driverPath, config, options.Debug).GetAwaiter().GetResult();
+        }
+
+        private static bool TryFetchEphemeralConfig(ClientCliOptions options, out CuaLinkConfig config)
+        {
+            config = null;
+            CliLogger.Info("Fetching connection settings from " + options.HostOverride + ":" + options.TunnelPortOverride.Value);
+            CuaLinkConfig fetched;
+            try
+            {
+                fetched = BootstrapService.FetchConfigAsync(
+                    options.HostOverride.Trim(),
+                    options.TunnelPortOverride.Value,
+                    options.HostCertSha256Override,
+                    options.BootstrapPin,
+                    BootstrapConfigTimeoutMs,
+                    CancellationToken.None).GetAwaiter().GetResult();
+            }
+            catch (Exception ex)
+            {
+                CliLogger.ErrorRaw("Error: " + ex.Message);
+                return false;
+            }
+
+            if (!options.TryBuildEphemeralConfig(fetched, out config, out string err))
+            {
+                CliLogger.ErrorRaw("Error: " + err);
+                return false;
+            }
+            return true;
         }
 
         private static async Task<int> RunClientAsync(string baseDir, string driverPath, CuaLinkConfig config, bool debug)
@@ -230,6 +294,10 @@ namespace CuaLinkClient
                     }
 
                     CliLogger.Info("Stopped");
+                    if (shutdownGuard.IsSessionEnding)
+                        Volatile.Write(ref _sessionEnding, true);
+                    // Self-delete must be scheduled before MarkCleanupDone lets the console close handler return.
+                    CompleteBootScope();
                     shutdownGuard.MarkCleanupDone();
                 }
             }
@@ -294,6 +362,9 @@ namespace CuaLinkClient
             Console.WriteLine("  --token <token>           Override Bearer token for this run (32-256 bytes)");
             Console.WriteLine("  --tunnel-token <token>    Override tunnel token for this run (32-256 bytes)");
             Console.WriteLine("  --cert-sha256 <hex>       Override expected HostCertSha256 fingerprint");
+            Console.WriteLine("  --ephemeral               Bootstrap mode: fetch settings from host in memory, self-delete on exit");
+            Console.WriteLine("                            (requires --host, --tunnel-port, --cert-sha256, --bootstrap-pin)");
+            Console.WriteLine("  --bootstrap-pin <pin>     6-digit bootstrap PIN (with --ephemeral)");
             Console.WriteLine("  -d, --debug               Enable debug logs (tunnel events and MCP summaries)");
             Console.WriteLine("  -v, --version             Show version");
             Console.WriteLine("  -h, --help                Show this help");

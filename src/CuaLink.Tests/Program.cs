@@ -24,6 +24,7 @@ namespace CuaLink.Tests
             tests.AddRange(HostAndCliTests.GetTests());
             tests.AddRange(TunnelTests.GetTests());
             tests.AddRange(DebugModeTests.GetTests());
+            tests.AddRange(BootstrapTests.GetTests());
 
             if (!string.IsNullOrWhiteSpace(filter))
             {
