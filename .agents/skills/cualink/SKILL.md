@@ -10,7 +10,7 @@ description: >-
 
 ## 1. MCP Access & Tool Selection
 
-`cualink-client` is a lazy MCP server backed by `cua-driver` over CuaLink's reverse tunnel.
+`cualink-client` is a lazy MCP server backed by `cua-driver` over CuaLink's reverse tunnel. On the target PC, `cua-driver.exe` delegates UIAccess-gated work (UWP/WinUI3 UIA, `delivery_mode: "foreground"` `SendInput`, `hotkey` foreground swaps) to the sibling `cua-driver-uia.exe` worker placed in the same folder.
 
 - Invoke tools with `call_mcp_tool(ServerName="cualink-client", ToolName="...", Arguments={...})`.
 - Look up unknown arguments in `<appDataDir>/mcp/cualink-client/<toolName>.json`; if absent, run `.\cua-driver.exe describe <toolName>`.
@@ -48,6 +48,7 @@ description: >-
 - Resolve targets dynamically inside `run_script` from `app.getState(...)` (by `id=<AutomationId>`, `role`, and `label`) rather than hardcoding row indices or pixel coordinates.
 - **Batching long loops safely**: `run_script` is capped at `max_calls: 500` and `timeout_ms: 120000`. For many iterations, guard with wall-clock time (e.g., `if (Date.now() - startMs > 100000) break;`), return completed counts, and split across batches.
 - **Background-first escalation**: Keep `delivery_mode: "background"` (default) on the first attempt. Switch to `"foreground"` only if the driver explicitly rejects background delivery (e.g., `background_unavailable`, `UIA pixel click unavailable`) or returns a verified no-op.
+- **UIAccess worker**: Foreground escalation relies on `cua-driver-uia.exe`. If `"foreground"` still fails with `not at UIAccess integrity` / `foreground_unavailable`, report to the user that `cua-driver-uia.exe` must sit next to `cua-driver.exe` on the target PC (same release) instead of retrying indefinitely.
 
 ### Step 4: Verify & End Session
 

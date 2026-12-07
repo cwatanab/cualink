@@ -11,9 +11,10 @@ CuaLink は操作元PCとリモート操作対象のWindows PCをネットワー
 
 ### 設計方針
 
-- ゼロインストール / 環境非汚染: 対象PCへソフトウェアをインストールせず、任意のフォルダやUSBメモリ上に配置した実行ファイル（`CuaLinkClient.exe`, `cua-driver.exe`, `cualink.ini`）から直接起動します。`cua-driver` の設定・キャッシュ・ブラウザプロファイルは一時フォルダ `.cualink-runtime-<id>` に完全に隔離され、テレメトリと自動更新も無効化されます。終了時は Windows Job Object（`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`）とコンソール終了フックにより自動クリーンアップされます。削除に失敗した場合は残存パスを警告として出力し、強制終了・電源断で残ったフォルダは次回起動時にロックファイルの判定で自動削除します。対象PCで二度と起動しない場合は手動で削除する必要があります。
+- ゼロインストール / 環境非汚染: 対象PCへソフトウェアをインストールせず、任意のフォルダやUSBメモリ上に配置した実行ファイル（`CuaLinkClient.exe`, `cua-driver.exe`, `cua-driver-uia.exe`, `cualink.ini`）から直接起動します。`cua-driver` の設定・キャッシュ・ブラウザプロファイルは一時フォルダ `.cualink-runtime-<id>` に完全に隔離され、テレメトリと自動更新も無効化されます。終了時は Windows Job Object（`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`）とコンソール終了フックにより自動クリーンアップされます。削除に失敗した場合は残存パスを警告として出力し、強制終了・電源断で残ったフォルダは次回起動時にロックファイルの判定で自動削除します。対象PCで二度と起動しない場合は手動で削除する必要があります。
 - 内蔵逆接続トンネル: 外部の `chisel.exe` は不要で、独自実装のTCP多重化逆接続トンネル（TLS 1.2 暗号化・Host 証明書 SHA-256 ピン留め・トンネル専用トークン認証・TCP ハーフクローズ対応・20秒 Keepalive・自動再接続）を内蔵しています。対象PCから操作元PCへの外向き通信（Outbound）のみで確立するため、対象PC側のWindowsファイアウォールに受信ルールを追加する必要がありません。
 - High-IL 対話実行: `CuaLinkClient.exe` は `requireAdministrator` マニフェストにより自動でUAC昇格し、`cua-driver.exe` を管理者権限（High-IL）で起動します。UAC昇格済みのアプリやインストーラ画面もUIPIに阻まれず操作できます。互換性設定等で昇格を回避して一般権限で実行された場合のみ、起動ログに警告を出力します。
+- UIAccess ワーカー併用: `cua-driver.exe` と同じフォルダに `cua-driver-uia.exe`（`uiAccess="true"` マニフェスト付きの Cua Driver 同梱ワーカー）を配置すると、`cua-driver` がワーカーを起動し、名前付きパイプ経由で処理を委譲します。対象は UWP / WinUI3 アプリへの UIA 操作や、`SetForegroundWindow` を伴う `delivery_mode: "foreground"` 入力・`hotkey` など、通常プロセスでは UIPI やフォアグラウンドロックに阻まれる操作です。ワーカーのプロセスも Windows Job Object の管理下で終了します。
 
 ---
 
@@ -32,9 +33,12 @@ flowchart TB
     direction LR
     CAPP["CuaLinkClient.exe\nPortable / High-IL"]
     DRV["cua-driver.exe\n127.0.0.1:8080"]
+    UIA["cua-driver-uia.exe\nUIAccess ワーカー"]
     GUI["対象PC GUI"]
     CAPP -->|"3. ローカル転送"| DRV
     DRV -->|"4. UIA / SendInput"| GUI
+    DRV -.->|"4'. 名前付きパイプ委譲"| UIA
+    UIA -.->|"UIA / SendInput\n(UIAccess)"| GUI
   end
 
   CAPP ==>|"0. TLS 1.2 逆接続 (:9000)\n証明書ピン留め + TunnelToken"| HAPP
@@ -48,6 +52,7 @@ flowchart TB
 | 2. トンネル転送 | `CuaLinkHost` → `CuaLinkClient` | 確立済み TLS トンネル経由で TCP ストリームを多重化転送 |
 | 3. ドライバ転送 | `CuaLinkClient` → `cua-driver.exe` (`127.0.0.1:8080`) | 隔離フォルダ（`.cualink-runtime-*`）で起動したローカルドライバへ転送 |
 | 4. GUI 操作 | `cua-driver.exe` → 対象PC デスクトップ | UIA 要素取得・`SendInput` 入力（High-IL 権限） |
+| 4'. UIAccess 委譲 | `cua-driver.exe` → `cua-driver-uia.exe` → 対象PC デスクトップ | UWP / フォアグラウンド入力など UIAccess が必要な操作を、同じフォルダのワーカーへ名前付きパイプ経由で委譲 |
 
 ---
 
@@ -60,6 +65,7 @@ cualink/
 ├── CuaLinkHost.exe           # 操作元PC用 CLI（Releaseビルド自動出力・Git除外）
 ├── CuaLinkClient.exe         # 対象PC用 CLI（Releaseビルド自動出力・Git除外）
 ├── cua-driver.exe            # Cua Driver 本体（別途取得して配置・Git除外）
+├── cua-driver-uia.exe        # Cua Driver UIAccess ワーカー（別途取得して配置・Git除外）
 ├── cualink.ini               # 共有設定ファイル（初回起動時自動生成・Git除外）
 ├── cualink-host.pfx          # Host 専用 TLS 自己署名証明書（操作元PCのみ・Git除外・対象PCへコピー不要）
 ├── AGENTS.md                 # エージェント向け運用ガードレール
@@ -109,6 +115,7 @@ cualink/
 <任意フォルダ または USB>:\cualink\
 ├── CuaLinkClient.exe         # 管理者昇格マニフェスト付きクライアント CLI
 ├── cua-driver.exe            # Cua Driver 本体
+├── cua-driver-uia.exe        # Cua Driver UIAccess ワーカー（cua-driver.exe と同じフォルダに配置）
 └── cualink.ini               # 操作元PCで生成・保存した設定ファイル
 ```
 
@@ -216,19 +223,19 @@ HostCertSha256=<64hex>
 
 1. 設定生成: `.\CuaLinkHost.exe init` を実行し、`cualink.ini`、`cualink-host.pfx`、`.agents/mcp_config.json` を自動生成します。IPv4 固定にしたい場合は `--host 192.168.x.x` を指定するか、`cualink.ini` を直接編集します。
 2. FW 許可登録: `.\CuaLinkHost.exe fw add` を実行し、Windows ファイアウォールへ受信許可ルール（ルール名: `cualink-host-<port>`、`Profile=Any`、`remoteip=localsubnet`、`program=<CuaLinkHost.exe>`）を追加します。UAC承認が1回発生します。ルールの削除は `.\CuaLinkHost.exe fw remove`、確認は `.\CuaLinkHost.exe fw status` です。
-3. 対象PCへ配布: あらかじめ [trycua/cua Releases](https://github.com/trycua/cua/releases) 等から `cua-driver.exe` を取得し、`CuaLinkClient.exe`・`cua-driver.exe`・`cualink.ini` の3ファイルを対象PC（または持込用USBメモリ）へコピーします。`cualink-host.pfx` は操作元PC専用のためコピーしません。
+3. 対象PCへ配布: あらかじめ [trycua/cua Releases](https://github.com/trycua/cua/releases) 等から Windows 版リリースアーカイブを取得し、同梱の `cua-driver.exe` と `cua-driver-uia.exe` を取り出します。`CuaLinkClient.exe`・`cua-driver.exe`・`cua-driver-uia.exe`・`cualink.ini` の4ファイルを対象PC（または持込用USBメモリ）の同じフォルダへコピーします。`cualink-host.pfx` は操作元PC専用のためコピーしません。
 
 ### 標準運用フロー
 
 1. Host 起動: 操作元PCで `.\CuaLinkHost.exe` を起動します（`Listening :9000 -> 127.0.0.1:18080`）。
 2. ネットワーク接続: 操作元PCと対象PCを同一LAN（またはDHCPスイッチ / LANケーブル直結）で接続します。
 3. Client 起動: 対象PCで `CuaLinkClient.exe` を起動してUAC確認を承認します。
-   - `cua-driver.exe` が隔離フォルダ `.cualink-runtime-*` で起動し、操作元PCへ自動で逆接続します。
+   - `cua-driver.exe` が隔離フォルダ `.cualink-runtime-*` で起動し、同じフォルダの `cua-driver-uia.exe` をワーカーとして利用しながら、操作元PCへ自動で逆接続します。
    - 接続が確立すると双方のコンソールに `Status: Connected` が表示されます。DHCPなしの直結時はリンクローカル割当のため10〜30秒待機した後に自動接続します。
 4. リモート操作実行: 操作元PCのAIエージェント / MCPクライアントから `http://127.0.0.1:18080/mcp` 経由でGUI操作を実行します。必要に応じて第8節のコマンドで疎通確認できます。
    - 基本操作ループ: `list_windows` / `launch_app` → `get_window_state` → `run_steps` → `verify_state`
    - 完了時は `end_session` を呼び出します。
-5. 終了: 対象PCの `CuaLinkClient` で `Ctrl+C` を押すかコンソールウィンドウを閉じると、`cua-driver.exe` と `.cualink-runtime-*` が自動で終了・削除されます。
+5. 終了: 対象PCの `CuaLinkClient` で `Ctrl+C` を押すかコンソールウィンドウを閉じると、`cua-driver.exe`・`cua-driver-uia.exe` と `.cualink-runtime-*` が自動で終了・削除されます。
 
 ---
 
@@ -285,6 +292,7 @@ Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:$($cfg.McpForwardPort)/mcp
 | ポート変更・exe 移動後に接続できない | 変更前のポートまたは旧 exe パスのみ FW 許可されている可能性があります | `.\CuaLinkHost.exe fw add` を再実行してルール（`cualink-host-<port>`）を更新します |
 | 書き込み保護USB等で実行した場合 | `cualink.ini` があるフォルダに一時フォルダを作成できません | `CuaLinkClient` は自動的に `%TEMP%` へフォールバックして `.cualink-runtime-*` を作成します |
 | UAC暗転画面が操作できない | Windowsのセキュアデスクトップ上の UAC 確認画面そのものは High-IL でも操作できません | 昇格済みアプリ・インストーラ画面は High-IL 起動で操作できます。UAC 確認画面そのものは人が承認してください。やむを得ない場合のみ一時的にレジストリ `PromptOnSecureDesktop=0` を使用し、作業後に `1` へ戻します。この操作はOS設定の変更を伴います |
+| `foreground` 入力が `not at UIAccess integrity` / `background_unavailable` で失敗する | `cua-driver-uia.exe` が `cua-driver.exe` と同じフォルダにないか、ワーカーが UIAccess で起動できていません。Windows は、信頼された証明書で署名され、かつ `Program Files` などのセキュアな場所にあるバイナリにしか UIAccess を付与しません | `cua-driver-uia.exe` を `cua-driver.exe` と同じフォルダに置き、`cua-driver.exe` と同じリリースのものを使います。それでも UIAccess が得られない場合は、`CuaLinkClient` のコンソールに出る `[driver]` ログでワーカーの起動状況を確認します |
 | OS再起動を挟む作業 | 再起動で対象PC上のプロセスが終了します | 再起動後に再度 `CuaLinkClient.exe` を起動します |
 | 画面ロック / スリープで操作停止 | ロック状態ではUIA取得・入力が停止します | リモート操作中は画面ロックおよびスリープに移行しない電源設定にします |
 | 複数台の同時並列操作 | 同一の `McpForwardPort`（`18080`）と `TunnelPort`（`9000`）は競合します | 対象PCごとにフォルダを分け、`TunnelPort` / `McpForwardPort` を変えて並列起動します。同一フォルダで `-c` のみ分けると `.agents/mcp_config.json` が上書きされます |
