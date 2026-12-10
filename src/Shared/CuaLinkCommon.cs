@@ -271,7 +271,8 @@ namespace CuaLink.Shared
 
         public void Save(string path)
         {
-            CuaLinkUtil.WriteAllTextAtomic(path, Serialize());
+            CuaLinkUtil.WriteAllTextAtomic(path, Serialize(), p => CuaLinkUtil.RestrictOwnerOnlyAcl(p, isDirectory: false));
+            CuaLinkUtil.RestrictOwnerOnlyAcl(path, isDirectory: false);
         }
 
         public string Serialize()
@@ -477,6 +478,11 @@ namespace CuaLink.Shared
         public static void WriteAllTextAtomic(string path, string content)
         {
             WriteAllBytesAtomic(path, Utf8NoBom.GetBytes(content ?? ""));
+        }
+
+        internal static void WriteAllTextAtomic(string path, string content, Action<string> prepareTempFile)
+        {
+            WriteAllBytesAtomic(path, Utf8NoBom.GetBytes(content ?? ""), prepareTempFile);
         }
 
         /// <summary>

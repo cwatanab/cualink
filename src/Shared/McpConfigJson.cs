@@ -66,7 +66,8 @@ namespace CuaLink.Shared
 
             try
             {
-                CuaLinkUtil.WriteAllTextAtomic(mcpConfigPath, merged);
+                CuaLinkUtil.WriteAllTextAtomic(mcpConfigPath, merged, p => CuaLinkUtil.RestrictOwnerOnlyAcl(p, isDirectory: false));
+                CuaLinkUtil.RestrictOwnerOnlyAcl(mcpConfigPath, isDirectory: false);
                 updated = true;
                 return true;
             }

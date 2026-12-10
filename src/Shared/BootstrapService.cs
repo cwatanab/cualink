@@ -38,6 +38,8 @@ namespace CuaLink.Shared
     public sealed class BootstrapService
     {
         public const int MaxBootstrapConnections = 2;
+        public const int BootstrapSlotWaitMs = 100;
+        public const int MaxBootstrapWaiters = 8;
         public const int MaxPinFailures = 5;
         public const int PeekTimeoutMs = 5000;
         public const int HeaderReadTimeoutMs = 5000;
@@ -61,10 +63,11 @@ namespace CuaLink.Shared
         private readonly string _certSha256;
         private readonly Action<string> _log;
         private readonly object _stateLock = new object();
+        private readonly SemaphoreSlim _connectionSlots = new SemaphoreSlim(MaxBootstrapConnections, MaxBootstrapConnections);
         private int _state;
         private int _pinFailures;
         private int _configDelivered;
-        private int _activeConnections;
+        private int _waitingConnections;
 
         public string Pin { get; }
         public string BundleSha256 { get; }
@@ -219,19 +222,36 @@ namespace CuaLink.Shared
             _log("Bootstrap disabled (tunnel authenticated)");
         }
 
-        internal bool TryEnterConnection()
+        internal async Task<bool> TryEnterConnectionAsync(CancellationToken ct, int waitMs = BootstrapSlotWaitMs)
         {
-            if (Interlocked.Increment(ref _activeConnections) > MaxBootstrapConnections)
+            if (_connectionSlots.Wait(0))
+                return true;
+
+            if (waitMs <= 0)
+                return false;
+
+            if (Interlocked.Increment(ref _waitingConnections) > MaxBootstrapWaiters)
             {
-                Interlocked.Decrement(ref _activeConnections);
+                Interlocked.Decrement(ref _waitingConnections);
                 return false;
             }
-            return true;
+            try
+            {
+                return await _connectionSlots.WaitAsync(waitMs, ct).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                return false;
+            }
+            finally
+            {
+                Interlocked.Decrement(ref _waitingConnections);
+            }
         }
 
         internal void ExitConnection()
         {
-            Interlocked.Decrement(ref _activeConnections);
+            _connectionSlots.Release();
         }
 
         private void ClearConfigBytes()
@@ -242,9 +262,10 @@ namespace CuaLink.Shared
         }
 
         /// <summary>Handles one HTTP request whose first byte is already known to be 'G'.</summary>
-        internal async Task HandleConnectionAsync(TcpClient client, Stream stream, bool isTls, string remoteIp, CancellationToken ct)
+        internal async Task HandleConnectionAsync(TcpClient client, Stream stream, bool isTls, string remoteIp, CancellationToken ct, Action onBeforeDrain = null)
         {
             BootstrapResponse response = null;
+            bool completedNormally = false;
             try
             {
                 var state = State;
@@ -268,10 +289,14 @@ namespace CuaLink.Shared
                 }
 
                 await WriteResponseAsync(client, stream, response, ct).ConfigureAwait(false);
+                completedNormally = true;
                 var onSent = response.OnSent;
                 response.OnSent = null;
                 response.OnFailed = null;
                 onSent?.Invoke();
+                // Release the bootstrap concurrency slot before waiting for client FIN drain
+                // so rapid sequential requests are not rejected by a previous connection's drain window.
+                onBeforeDrain?.Invoke();
                 await DrainAsync(client, stream, ct).ConfigureAwait(false);
             }
             catch (Exception)
@@ -285,7 +310,10 @@ namespace CuaLink.Shared
             finally
             {
                 try { stream.Dispose(); } catch { }
-                TunnelProtocol.CloseQuietly(client);
+                if (completedNormally)
+                    TunnelProtocol.CloseGracefully(client);
+                else
+                    TunnelProtocol.CloseQuietly(client);
             }
         }
 
@@ -794,6 +822,9 @@ if($dir -and (Test-Path -LiteralPath $dir)){Remove-Item -LiteralPath $dir -Recur
         public override bool CanRead => true;
         public override bool CanSeek => false;
         public override bool CanWrite => _inner.CanWrite;
+        public override bool CanTimeout => _inner.CanTimeout;
+        public override int ReadTimeout { get => _inner.ReadTimeout; set => _inner.ReadTimeout = value; }
+        public override int WriteTimeout { get => _inner.WriteTimeout; set => _inner.WriteTimeout = value; }
         public override long Length => throw new NotSupportedException();
         public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
         public override void Flush() { _inner.Flush(); }
@@ -821,11 +852,73 @@ if($dir -and (Test-Path -LiteralPath $dir)){Remove-Item -LiteralPath $dir -Recur
             return _inner.ReadAsync(buffer, offset, count, cancellationToken);
         }
 
+        public override IAsyncResult BeginRead(byte[] buffer, int offset, int count, AsyncCallback callback, object state)
+        {
+            if (count > 0 && _pos < _prefix.Length)
+            {
+                var ar = new CompletedReadAsyncResult(TakePrefix(buffer, offset, count), state);
+                callback?.Invoke(ar);
+                return ar;
+            }
+            return _inner.BeginRead(buffer, offset, count, callback, state);
+        }
+
+        public override int EndRead(IAsyncResult asyncResult)
+        {
+            if (asyncResult is CompletedReadAsyncResult completed)
+            {
+                completed.DisposeWaitHandle();
+                return completed.BytesRead;
+            }
+            return _inner.EndRead(asyncResult);
+        }
+
         public override void Write(byte[] buffer, int offset, int count) { _inner.Write(buffer, offset, count); }
 
         public override Task WriteAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
         {
             return _inner.WriteAsync(buffer, offset, count, cancellationToken);
+        }
+
+        public override IAsyncResult BeginWrite(byte[] buffer, int offset, int count, AsyncCallback callback, object state)
+        {
+            return _inner.BeginWrite(buffer, offset, count, callback, state);
+        }
+
+        public override void EndWrite(IAsyncResult asyncResult)
+        {
+            _inner.EndWrite(asyncResult);
+        }
+
+        private sealed class CompletedReadAsyncResult : IAsyncResult
+        {
+            private ManualResetEvent _waitHandle;
+            public readonly int BytesRead;
+            public object AsyncState { get; }
+            public bool CompletedSynchronously => true;
+            public bool IsCompleted => true;
+
+            public WaitHandle AsyncWaitHandle
+            {
+                get
+                {
+                    if (_waitHandle == null)
+                        Interlocked.CompareExchange(ref _waitHandle, new ManualResetEvent(true), null);
+                    return _waitHandle;
+                }
+            }
+
+            public CompletedReadAsyncResult(int bytesRead, object state)
+            {
+                BytesRead = bytesRead;
+                AsyncState = state;
+            }
+
+            public void DisposeWaitHandle()
+            {
+                var wh = Interlocked.Exchange(ref _waitHandle, null);
+                wh?.Dispose();
+            }
         }
 
         protected override void Dispose(bool disposing)

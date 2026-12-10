@@ -42,6 +42,7 @@ namespace CuaLink.Tests
             yield return TestCase.Async("Bootstrap_Stage1Script_PowerShell_DownloadsVerifiesExtracts", Bootstrap_Stage1Script_PowerShell_DownloadsVerifiesExtracts);
             yield return TestCase.Async("Bootstrap_Stage1Script_PowerShell_RollsBackOnLaunchFailure", Bootstrap_Stage1Script_PowerShell_RollsBackOnLaunchFailure);
             yield return TestCase.Async("Bootstrap_Stage1Script_PowerShell_RejectsZipTraversalEntry", Bootstrap_Stage1Script_PowerShell_RejectsZipTraversalEntry);
+            yield return TestCase.Async("Bootstrap_RapidSequentialRequests_DoNotTriggerSlotRace", Bootstrap_RapidSequentialRequests_DoNotTriggerSlotRace);
         }
 
         // ---------- helpers ----------
@@ -991,6 +992,20 @@ namespace CuaLink.Tests
             finally
             {
                 CuaLinkUtil.TryDeleteDirectoryForcefully(temp, out _);
+            }
+        }
+
+        private static async Task Bootstrap_RapidSequentialRequests_DoNotTriggerSlotRace()
+        {
+            using (var f = StartFixture())
+            {
+                for (int i = 0; i < 20; i++)
+                {
+                    var r = await HttpGetAsync(f.Port, "/favicon.ico");
+                    TestUtil.Assert(r.Status == 404, "Rapid sequential request #" + i + " should return 404, got " + r.Status);
+                }
+                var stage1 = await HttpGetAsync(f.Port, "/" + f.Service.Pin);
+                TestUtil.Assert(stage1.Status == 200, "Stage 1 should succeed after rapid sequential requests");
             }
         }
     }

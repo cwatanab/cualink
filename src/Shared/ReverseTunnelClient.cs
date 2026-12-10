@@ -175,7 +175,7 @@ namespace CuaLink.Shared
                     if (authResp.Value.Type == TunnelFrameType.AuthFailed)
                         throw new UnauthorizedAccessException("Tunnel authentication with host failed. Check TunnelToken in cualink.ini.");
                     if (authResp.Value.Type == TunnelFrameType.Busy)
-                        throw new IOException("Host rejected connection: another client from a different IP is already connected.");
+                        throw new IOException("Host rejected connection: another client is already connected.");
                     if (authResp.Value.Type != TunnelFrameType.AuthOk)
                         throw new InvalidDataException("Unexpected authentication response frame: " + authResp.Value.Type);
 
