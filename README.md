@@ -1,4 +1,4 @@
-# CuaLink v0.2.0 — `cua-driver` リモート操作アプリケーション
+# CuaLink v0.2.0（`cua-driver` リモート操作アプリケーション）
 
 ## 1. 概要・目的
 
@@ -92,14 +92,19 @@ cualink/
     │   ├── ClientCliOptions.cs
     │   ├── Program.cs
     │   └── app.manifest
-    ├── Shared/               # 共通設定(INI)・JSONマージ・TLS・逆接続トンネル・ブートストラップ・ランタイム掃除
+    ├── Shared/               # 共通設定(INI)・ユーティリティ・プロセス管理・JSONマージ・TLS・逆接続トンネル・ブートストラップ・デバッグ検査・ランタイム掃除
     │   ├── BootstrapService.cs
     │   ├── BoundedStreamWriter.cs
     │   ├── CliHelpers.cs
-    │   ├── CuaLinkCommon.cs
+    │   ├── CuaLinkConfig.cs
+    │   ├── CuaLinkUtil.cs
     │   ├── EphemeralBootScope.cs
     │   ├── McpConfigJson.cs
+    │   ├── McpConfigJson.Parser.cs
     │   ├── McpStreamInspector.cs
+    │   ├── McpStreamInspector.HttpParser.cs
+    │   ├── McpStreamInspector.JsonRpc.cs
+    │   ├── ProcessLifecycle.cs
     │   ├── ReverseTunnelClient.cs
     │   ├── ReverseTunnelServer.cs
     │   ├── RuntimeDirectoryManager.cs
@@ -184,7 +189,7 @@ HostCertSha256=<64hex>
 | `TunnelToken` | `cualink-<64hex>` | 逆接続トンネル認証専用トークン（32文字以上・UTF-8 256バイト以内・`Token` とは別値） |
 | `HostCertSha256` | `<64hex>` | Host TLS 証明書（`cualink-host.pfx`）の SHA-256 フィンガープリント（Client がピン留め検証） |
 
-> - 設定ファイルは UTF-8（BOMなし）で保存されます。読み込み時は `;` または `#` で始まるコメント行・空行を無視し、セクション名およびキー名の大文字・小文字を区別しません。
+> - 設定ファイルは UTF-8（BOMなし）で保存され、NTFS 環境では現在のユーザー・`Administrators`・`SYSTEM` のみにアクセス権を限定する ACL が設定されます（`cualink-host.pfx` と `.agents/mcp_config.json` も同様）。読み込み時は `;` または `#` で始まるコメント行・空行を無視し、セクション名およびキー名の大文字・小文字を区別しません。
 > - Windows 10/11 は標準で mDNS（`.local`）に対応しているため、`HostAddress` に `<操作元PC名>.local` を指定すれば、DHCP環境でも直結リンクローカル（`169.254.x.x`）環境でもIPアドレスを都度調べずに接続できます。
 
 ---
@@ -262,26 +267,25 @@ HostCertSha256=<64hex>
 
 ### ブートストラップ配布（USB を使わない導入）
 
-対象PCへファイルをコピーせずに、PowerShell のワンライナー1行で Client を導入・起動できます。
+対象PCへファイルをコピーせずに、PowerShell のワンライナー1行で Client を導入・起動できます。Stage 1（ローダースクリプト取得）・Stage 2（バンドル取得）・Stage 3（設定取得）のすべてを TLS 1.2 と Host 証明書 SHA-256 ピン留めで保護しており、平文 HTTP の要求は `400` で拒否します。
 
-> **前提（重要）**: 操作元PCと対象PCは、LAN ケーブル直結または信頼できる閉じたネットワークで接続してください。最初の Stage 1（平文 HTTP）は改ざんを技術的に防げません。共有 LAN や不特定多数が接続するネットワークでは使用しないでください。Host 起動時にも `[WARN]` で表示されます。
-
-1. 操作元PCで、Host と同じフォルダに `CuaLinkClient.exe`・`cua-driver.exe`・`cua-driver-uia.exe` を置きます（ファイアウォール受信ルールが未登録の場合は事前に `.\CuaLinkHost.exe fw add` を実行してください。未登録時は Host 起動時に `[WARN]` が表示されます）。
-2. `.\CuaLinkHost.exe run -b` で起動します。6桁の PIN と、対象PCで実行するワンライナーがコンソールに表示されます（ローカルインターフェースごとの代替行も表示されます）。
+1. ファイアウォール受信ルールが未登録の場合は、事前に `.\CuaLinkHost.exe fw add` を実行してください（未登録時は Host 起動時に `[WARN]` が表示されます）。操作元PCで Host と同じフォルダに `CuaLinkClient.exe`・`cua-driver.exe`・`cua-driver-uia.exe` を置きます。
+2. `.\CuaLinkHost.exe run -b` で起動します。6桁の PIN と、証明書 SHA-256 フィンガープリントを埋め込んだ対象PC用ワンライナーがコンソールに表示されます（ローカルインターフェースごとの代替行も表示されます）。
    ```powershell
-   $w=New-Object Net.WebClient;$w.Proxy=$null;iex $w.DownloadString('http://192.168.x.x:9000/123456')
+   &{$h='192.168.x.x';$p=9000;...;... -ieq '<HostCertSha256>';...;iex $x}
    ```
-3. 対象PCの PowerShell でワンライナーを実行し、UAC を承認します。スクリプトは次の順に処理します。
+3. 対象PCの PowerShell でワンライナーを実行し、UAC を承認します。ワンライナーは Host 証明書の SHA-256 を検証したうえで Stage 1 スクリプトを取得・実行し、スクリプトは次の順に処理します。
    - `%TEMP%\cualink-boot-<16桁hex>` を作り、バンドル（3つの exe のみ）を TLS 1.2・証明書ピン留めでダウンロードします。
    - SHA-256 と ZIP エントリ（3ファイルの許可リスト）を検証して展開し、`CuaLinkClient.exe --ephemeral ...` を管理者権限で起動します。
    - 失敗時や UAC をキャンセルした場合は、作成したフォルダを削除します。
 4. Client は接続設定（トークン類）を TLS 経由で1回だけ取得し、メモリ上にだけ保持します。対象PCに `cualink.ini` は書き込まれません。
 5. 最初のトンネル認証が成功した時点で配布は自動停止し、以降の要求には `410 Gone` を返します。再配布するには Host を再起動してください（新しい PIN が発行されます）。
-6. Client を終了すると実行フォルダは自動で削除されます。サインアウトやシャットダウンで終了した場合（または削除ヘルパーを起動できなかった場合）は、次回再起動時に削除するよう予約します。削除し損ねたフォルダは、次回のブートストラップ起動時に安全確認をしてから削除します。
+6. Client を終了すると実行フォルダは自動で削除されます。サインアウトやシャットダウンで終了した場合（または削除ヘルパーを起動できなかった場合）は、次回再起動時に削除するよう予約します。削除し損ねたフォルダは次回のブートストラップ起動時に安全確認をしてから削除します。
 
 保護の仕組みは次のとおりです。
+- Stage 1 を含むすべてのブートストラップ要求で TLS 1.2 が必須です。平文 HTTP の要求には `400` を返し、PIN 誤り回数には数えません。
 - PIN の誤りが5回に達すると配布をロックアウトし、以降はすべての要求に `403` を返します。PIN 形式でないパス（`/favicon.ico` など）には `404` を返し、誤り回数には数えません。
-- 同時に処理するブートストラップ接続は2本までです。トンネル接続はこの制限を受けません。
+- 同時に処理するブートストラップ接続は2本までです（空き待ちは最大8本・100ミリ秒まで待機し、応答を送信した時点でスロットを解放します）。トンネル接続はこの制限を受けません。
 - `/config` への2回目の要求には `410` を返します。Client がこの応答を受けると、傍受の可能性を示すメッセージ（`Connection settings were already retrieved by another client...`）を表示して終了します。この場合は Host を再起動し、信頼できるネットワークでやり直してください。
 
 次の環境では動作しません。
@@ -343,11 +347,11 @@ Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:$($cfg.McpForwardPort)/mcp
 | 直結直後にすぐ接続されない | DHCPが存在しない場合、リンクローカル（`169.254.x.x`）の割当に10〜30秒かかります | `CuaLinkClient` が2.5秒間隔で自動リトライするため、そのまま待機します |
 | `.local` で名前解決できない | グループポリシー等でmDNSが無効化されている場合があります | `cualink.ini` の `HostAddress` に操作元PCの IPv4 アドレス（`ipconfig` で確認した DHCP IP または `169.254.x.x`）を設定するか、`--host <IP>` を指定して起動します |
 | `Authentication error` / `TLS verification error` で終了する | `TunnelToken` または `HostCertSha256` が一致していません | 操作元PCの `cualink.ini` を対象PCへ再コピーします。v0.1.0 からの移行時は Host で `init` を再実行し、Host / Client 双方を v0.2.0 へ更新してください |
-| `Host rejected connection` で接続できずリトライを繰り返す | 別の Client が既に接続中です（同一IPを含む重複接続はアクティブなセッションを保護するため拒否されます） | 既存の Client を終了してから接続します |
+| `Host rejected connection` で接続できずリトライを繰り返す | 別の Client が既に接続中です（既存セッションへ `Ping` を送り 1.5 秒以内に応答がある場合は重複接続を拒否します。瞬断などで応答しない古いセッションは再接続時に自動で置き換わります） | 既存の Client を終了してから接続します |
 | ポート変更・exe 移動後に接続できない | 変更前のポートまたは旧 exe パスのみ FW 許可されている可能性があります | `.\CuaLinkHost.exe fw add` を再実行してルール（`cualink-host-<port>`）を更新します |
 | 書き込み保護USB等で実行した場合 | `cualink.ini` があるフォルダに一時フォルダを作成できません | `CuaLinkClient` は自動的に `%TEMP%` へフォールバックして `.cualink-runtime-*` を作成します |
 | UAC暗転画面が操作できない | Windowsのセキュアデスクトップ上の UAC 確認画面そのものは High-IL でも操作できません | 昇格済みアプリ・インストーラ画面は High-IL 起動で操作できます。UAC 確認画面そのものは人が承認してください。やむを得ない場合のみ一時的にレジストリ `PromptOnSecureDesktop=0` を使用し、作業後に `1` へ戻します。この操作はOS設定の変更を伴います |
 | `foreground` 入力が `not at UIAccess integrity` / `background_unavailable` で失敗する | `cua-driver-uia.exe` が `cua-driver.exe` と同じフォルダにないか、ワーカーが UIAccess で起動できていません。Windows は、信頼された証明書で署名され、かつ `Program Files` などのセキュアな場所にあるバイナリにしか UIAccess を付与しません | `cua-driver-uia.exe` を `cua-driver.exe` と同じフォルダに置き、`cua-driver.exe` と同じリリースのものを使います。それでも UIAccess が得られない場合は、`CuaLinkClient` のコンソールに出る `[driver]` ログでワーカーの起動状況を確認します |
-| OS再起動を挟む作業 | 再起動で対象PC上のプロセスが終了します | 再起動後に再度 `CuaLinkClient.exe` を起動します |
+| OS再起動を挟む作業 | 再起動で対象PC上のプロセスが終了します | 再起動後に改めて `CuaLinkClient.exe` を起動します |
 | 画面ロック / スリープで操作停止 | ロック状態ではUIA取得・入力が停止します | リモート操作中は画面ロックおよびスリープに移行しない電源設定にします |
 | 複数台の同時並列操作 | 同一の `McpForwardPort`（`18080`）と `TunnelPort`（`9000`）は競合します | 対象PCごとにフォルダを分け、`TunnelPort` / `McpForwardPort` を変えて並列起動します。同一フォルダで `-c` のみ分けると `.agents/mcp_config.json` が上書きされます |
