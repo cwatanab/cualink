@@ -231,10 +231,9 @@ namespace CuaLinkHost
         {
             if (!HostService.IsFirewallRulePresent(cfg.TunnelPort))
                 CliLogger.Info("[WARN] Firewall rule for TCP " + cfg.TunnelPort + " not found. Run 'CuaLinkHost.exe fw add' if the target PC cannot connect.");
-            CliLogger.Info("[WARN] Bootstrap requires a trusted direct/closed network. Do not use on shared LANs.");
-            CliLogger.Info("Bootstrap enabled (PIN " + service.Pin + "). Run on the target PC in PowerShell:");
+            CliLogger.Info("Bootstrap enabled (TLS 1.2 pinned, PIN " + service.Pin + "). Run on the target PC in PowerShell:");
             if (BootstrapService.IsSafeHostName(cfg.HostAddress))
-                Console.WriteLine("  " + BootstrapService.BuildOneLiner(cfg.HostAddress, cfg.TunnelPort, service.Pin));
+                Console.WriteLine("  " + BootstrapService.BuildOneLiner(cfg.HostAddress, cfg.TunnelPort, service.Pin, service.CertSha256));
             var addrs = BootstrapService.GetLocalIPv4Addresses();
             if (addrs.Count > 0)
             {
@@ -243,7 +242,7 @@ namespace CuaLinkHost
                 {
                     if (string.Equals(kv.Value, cfg.HostAddress, StringComparison.OrdinalIgnoreCase)) continue;
                     Console.WriteLine("  # " + kv.Key);
-                    Console.WriteLine("  " + BootstrapService.BuildOneLiner(kv.Value, cfg.TunnelPort, service.Pin));
+                    Console.WriteLine("  " + BootstrapService.BuildOneLiner(kv.Value, cfg.TunnelPort, service.Pin, service.CertSha256));
                 }
             }
         }

@@ -25,12 +25,15 @@ namespace CuaLink.Shared
         private readonly SemaphoreSlim _writeLock = new SemaphoreSlim(1, 1);
         private readonly ConcurrentDictionary<uint, BoundedStreamWriter> _localStreams = new ConcurrentDictionary<uint, BoundedStreamWriter>();
         private readonly object _streamRegLock = new object();
+        private readonly object _probeLock = new object();
         private readonly int _controlWriteTimeoutMs;
         private readonly int _maxConcurrentStreams;
         private readonly int _halfCloseIdleTimeoutMs;
         private readonly byte[] _readHeaderBuffer = new byte[TunnelProtocol.FrameHeaderBytes];
 
         private byte[] _sendBuffer = new byte[TunnelProtocol.FrameHeaderBytes + TunnelProtocol.MaxAuthPayloadBytes];
+        private TaskCompletionSource<bool> _probePongTcs;
+        private Task<bool> _activeProbeTask;
         private long _totalPendingWriteBytes;
         private long _lastPingSentTicks;
         private int _pongPending;
@@ -169,6 +172,88 @@ namespace CuaLink.Shared
             finally
             {
                 _writeLock.Release();
+            }
+        }
+
+        public void NotifyPongReceived()
+        {
+            TaskCompletionSource<bool> tcs;
+            lock (_probeLock)
+            {
+                tcs = _probePongTcs;
+            }
+            tcs?.TrySetResult(true);
+        }
+
+        /// <summary>
+        /// Actively probes whether the remote peer responds to a Ping with Pong within timeoutMs.
+        /// Concurrent probes on the same session coalesce onto one in-flight Ping.
+        /// </summary>
+        public async Task<bool> ProbeAliveAsync(int timeoutMs, CancellationToken callerCt)
+        {
+            if (!IsConnected)
+                return false;
+
+            int effectiveTimeoutMs = timeoutMs > 0 ? timeoutMs : TunnelProtocol.DefaultSessionProbeTimeoutMs;
+            Task<bool> probeTask;
+            lock (_probeLock)
+            {
+                if (!IsConnected)
+                    return false;
+                if (_activeProbeTask != null && !_activeProbeTask.IsCompleted)
+                {
+                    probeTask = _activeProbeTask;
+                }
+                else
+                {
+                    var tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                    _probePongTcs = tcs;
+                    probeTask = RunProbeCoreAsync(tcs, effectiveTimeoutMs);
+                    _activeProbeTask = probeTask;
+                }
+            }
+
+            if (!callerCt.CanBeCanceled)
+                return await probeTask.ConfigureAwait(false);
+
+            var callerCancelTcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            using (TunnelProtocol.SafeRegister(callerCt, () => callerCancelTcs.TrySetResult(true)))
+            {
+                var done = await Task.WhenAny(probeTask, callerCancelTcs.Task).ConfigureAwait(false);
+                if (done != probeTask)
+                    callerCt.ThrowIfCancellationRequested();
+                return await probeTask.ConfigureAwait(false);
+            }
+        }
+
+        private async Task<bool> RunProbeCoreAsync(TaskCompletionSource<bool> pongTcs, int timeoutMs)
+        {
+            try
+            {
+                await WriteFrameAsync(TunnelFrameType.Ping, 0, null, 0, 0, timeoutMs).ConfigureAwait(false);
+                using (var delayCts = TunnelProtocol.CreateLinkedCtsSafe(Token))
+                {
+                    var delayTask = Task.Delay(timeoutMs, delayCts.Token);
+                    var winner = await Task.WhenAny(pongTcs.Task, delayTask).ConfigureAwait(false);
+                    try { delayCts.Cancel(); } catch { }
+                    return winner == pongTcs.Task && pongTcs.Task.Result;
+                }
+            }
+            catch
+            {
+                return false;
+            }
+            finally
+            {
+                pongTcs.TrySetResult(false);
+                lock (_probeLock)
+                {
+                    if (ReferenceEquals(_probePongTcs, pongTcs))
+                    {
+                        _probePongTcs = null;
+                        _activeProbeTask = null;
+                    }
+                }
             }
         }
 
@@ -449,6 +534,13 @@ namespace CuaLink.Shared
         {
             if (Interlocked.Exchange(ref _aborted, 1) != 0)
                 return;
+
+            TaskCompletionSource<bool> probeTcs;
+            lock (_probeLock)
+            {
+                probeTcs = _probePongTcs;
+            }
+            probeTcs?.TrySetResult(false);
 
             try { Cts.Cancel(); } catch { }
             TunnelProtocol.CloseQuietly(ControlClient);

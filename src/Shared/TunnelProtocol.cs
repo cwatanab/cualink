@@ -51,6 +51,7 @@ namespace CuaLink.Shared
         public const int DefaultConnectTimeoutMs = 5000;
         public const int DefaultKeepaliveIntervalMs = 20000;
         public const int DefaultReadIdleTimeoutMs = 60000;
+        public const int DefaultSessionProbeTimeoutMs = 1500;
         public const int DefaultReconnectDelayMs = 2500;
         public const int DefaultLocalWriteTimeoutMs = 10000;
         public const int DefaultControlWriteTimeoutMs = 15000;

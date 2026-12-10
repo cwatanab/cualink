@@ -32,7 +32,7 @@ namespace CuaLink.Shared
     }
 
     /// <summary>
-    /// Bootstrap delivery multiplexed on the tunnel port: Stage 1 loader (HTTP/HTTPS),
+    /// Bootstrap delivery multiplexed on the tunnel port: Stage 1 loader (HTTPS only),
     /// Stage 2 bundle (HTTPS only) and Stage 3 one-time config (HTTPS only).
     /// </summary>
     public sealed class BootstrapService
@@ -176,10 +176,35 @@ namespace CuaLink.Shared
             return !string.IsNullOrEmpty(host) && host.Length <= MaxHostNameLength && HostNameRegex.IsMatch(host);
         }
 
-        public static string BuildOneLiner(string host, int port, string pin)
+        public static string BuildOneLiner(string host, int port, string pin, string certSha256)
         {
-            return "$w=New-Object Net.WebClient;$w.Proxy=$null;iex $w.DownloadString('http://" + host + ":" +
-                port.ToString(CultureInfo.InvariantCulture) + "/" + pin + "')";
+            if (!IsSafeHostName(host))
+                throw new ArgumentException("Unsafe host name.", nameof(host));
+            if (!CuaLinkConfig.IsValidPort(port))
+                throw new ArgumentOutOfRangeException(nameof(port), "Port must be between 1 and 65535.");
+            if (!IsValidPin(pin))
+                throw new ArgumentException("PIN must be 6 digits.", nameof(pin));
+            var fp = TunnelTls.NormalizeFingerprint(certSha256);
+            if (!TunnelTls.IsValidFingerprint(fp))
+                throw new ArgumentException("Invalid certificate fingerprint.", nameof(certSha256));
+
+            return "&{$h='" + host + "';$p=" + port.ToString(CultureInfo.InvariantCulture) +
+                ";$n=[string][char]13+[string][char]10;" +
+                "$t=New-Object Net.Sockets.TcpClient;$t.ReceiveTimeout=15000;$t.SendTimeout=15000;$s=$null;" +
+                "try{$t.Connect($h,$p);" +
+                "$c=[Net.Security.RemoteCertificateValidationCallback]{param($a,$b)if($null -eq $b){return $false};$d=[Security.Cryptography.SHA256]::Create();try{[BitConverter]::ToString($d.ComputeHash($b.GetRawCertData())).Replace('-','') -ieq '" + fp + "'}finally{$d.Dispose()}};" +
+                "$s=New-Object Net.Security.SslStream($t.GetStream(),$false,$c);" +
+                "$s.AuthenticateAsClient($h,$null,[Security.Authentication.SslProtocols]::Tls12,$false);" +
+                "$q=[Text.Encoding]::ASCII.GetBytes('GET /" + pin + " HTTP/1.1'+$n+'Host: '+$h+':'+$p+$n+'Connection: close'+$n+$n);" +
+                "$s.Write($q,0,$q.Length);$s.Flush();" +
+                "$r=New-Object IO.StreamReader($s,[Text.Encoding]::ASCII);" +
+                "$st=$r.ReadLine();if($st -notlike 'HTTP/1.1 200 *'){throw $st};" +
+                "$l=-1;while($k=$r.ReadLine()){if($k -match '^Content-Length:\\s*(\\d+)$'){$l=[int]$matches[1]}};" +
+                "if($l -lt 0){throw 'Missing Content-Length'};" +
+                "$b=New-Object char[] $l;$o=0;while($o -lt $l){$m=$r.Read($b,$o,$l-$o);if($m -le 0){throw 'EOF'};$o+=$m};" +
+                "$x=-join $b}" +
+                "finally{if($s){$s.Dispose()};$t.Close()};" +
+                "iex $x}";
         }
 
         public static List<KeyValuePair<string, string>> GetLocalIPv4Addresses()
@@ -322,6 +347,7 @@ namespace CuaLink.Shared
             var state = State;
             if (state == BootstrapState.LockedOut) return FixedResponse(403);
             if (state == BootstrapState.Disabled) return FixedResponse(410);
+            if (!isTls) return FixedResponse(400);
 
             if (!TryParseRequest(requestHead, out string method, out string path, out string hostHeader))
                 return FixedResponse(400);
@@ -355,7 +381,6 @@ namespace CuaLink.Shared
 
             if (sub == "/bundle.zip")
             {
-                if (!isTls) return FixedResponse(400);
                 return new BootstrapResponse
                 {
                     Status = 200,
@@ -366,7 +391,6 @@ namespace CuaLink.Shared
 
             if (sub == "/config")
             {
-                if (!isTls) return FixedResponse(400);
                 byte[] cfg;
                 lock (_stateLock)
                 {

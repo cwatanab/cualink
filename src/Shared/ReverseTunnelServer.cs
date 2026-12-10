@@ -24,6 +24,7 @@ namespace CuaLink.Shared
         private readonly DebugActivityTracker _debug;
         private readonly int _authTimeoutMs;
         private readonly int _readIdleTimeoutMs;
+        private readonly int _sessionProbeTimeoutMs;
         private readonly int _maxConcurrentStreams;
         private readonly BootstrapService _bootstrap;
 
@@ -67,7 +68,8 @@ namespace CuaLink.Shared
             int readIdleTimeoutMs = TunnelProtocol.DefaultReadIdleTimeoutMs,
             int maxConcurrentStreams = TunnelProtocol.MaxConcurrentStreams,
             Action<string> debugLog = null,
-            BootstrapService bootstrap = null)
+            BootstrapService bootstrap = null,
+            int sessionProbeTimeoutMs = TunnelProtocol.DefaultSessionProbeTimeoutMs)
         {
             if (controlPort < 0 || controlPort > 65535)
                 throw new ArgumentOutOfRangeException(nameof(controlPort), "Control port must be between 0 and 65535.");
@@ -89,6 +91,8 @@ namespace CuaLink.Shared
                 throw new ArgumentOutOfRangeException(nameof(readIdleTimeoutMs), "Read idle timeout must be positive.");
             if (maxConcurrentStreams <= 0)
                 throw new ArgumentOutOfRangeException(nameof(maxConcurrentStreams), "Max concurrent streams must be positive.");
+            if (sessionProbeTimeoutMs <= 0)
+                throw new ArgumentOutOfRangeException(nameof(sessionProbeTimeoutMs), "Session probe timeout must be positive.");
 
             _controlPort = controlPort;
             _forwardPort = forwardPort;
@@ -99,6 +103,7 @@ namespace CuaLink.Shared
             _debug = new DebugActivityTracker(debugLog);
             _authTimeoutMs = authTimeoutMs;
             _readIdleTimeoutMs = readIdleTimeoutMs;
+            _sessionProbeTimeoutMs = sessionProbeTimeoutMs;
             _maxConcurrentStreams = maxConcurrentStreams;
             _bootstrap = bootstrap;
         }
@@ -282,11 +287,13 @@ namespace CuaLink.Shared
                 pendingAuthHeld = false;
                 bootstrap?.DisableAfterTunnelAuth();
 
-                if (!TryReserveSession(session, remoteEp, out string rejectReason, out replacedConnectedSession))
+                var reserveResult = await TryReserveSessionAsync(session, remoteEp, sessionCts.Token).ConfigureAwait(false);
+                replacedConnectedSession = reserveResult.ReplacedConnectedSession;
+                if (!reserveResult.Reserved)
                 {
-                    if (!string.IsNullOrEmpty(rejectReason))
+                    if (!string.IsNullOrEmpty(reserveResult.RejectReason))
                     {
-                        _log(rejectReason);
+                        _log(reserveResult.RejectReason);
                         try
                         {
                             await session.WriteFrameAsync(TunnelFrameType.Busy, 0, null, 0, 0, _authTimeoutMs).ConfigureAwait(false);
@@ -316,6 +323,11 @@ namespace CuaLink.Shared
                     {
                         _debug.Emit("[keepalive] PING");
                         session.SendPongCoalesced();
+                    }
+                    else if (frame.Value.Type == TunnelFrameType.Pong)
+                    {
+                        _debug.Emit("[keepalive] PONG");
+                        session.NotifyPongReceived();
                     }
                 }
             }
@@ -422,41 +434,90 @@ namespace CuaLink.Shared
             return address.IsIPv4MappedToIPv6 ? address.MapToIPv4() : address;
         }
 
-        private bool TryReserveSession(
+        private struct ReserveSessionResult
+        {
+            public bool Reserved;
+            public string RejectReason;
+            public bool ReplacedConnectedSession;
+        }
+
+        private async Task<ReserveSessionResult> TryReserveSessionAsync(
             TunnelSession newSession,
             string remoteEp,
-            out string rejectReason,
-            out bool replacedConnectedSession)
+            CancellationToken ct)
         {
-            rejectReason = null;
-            replacedConnectedSession = false;
-            TunnelSession oldSession;
-            string oldRemoteEp;
-            lock (_sessionLock)
+            TunnelSession verifiedDeadSession = null;
+
+            for (int attempt = 0; attempt < 2; attempt++)
             {
-                if (Volatile.Read(ref _disposed) != 0 || newSession.Token.IsCancellationRequested)
-                    return false;
+                TunnelSession oldSession;
+                string oldRemoteEp;
+                bool needProbe = false;
+                bool replacedConnected = false;
 
-                oldSession = _activeSession;
-                oldRemoteEp = _activeSessionRemoteEp;
-
-                if (oldSession != null && oldSession.IsConnected)
+                lock (_sessionLock)
                 {
-                    rejectReason = "[WARN] Rejected duplicate client from " + remoteEp + " while active session from " + (oldRemoteEp ?? "unknown") + " is connected.";
-                    return false;
+                    if (Volatile.Read(ref _disposed) != 0 || newSession.Token.IsCancellationRequested)
+                        return new ReserveSessionResult { Reserved = false };
+
+                    oldSession = _activeSession;
+                    oldRemoteEp = _activeSessionRemoteEp;
+
+                    if (oldSession != null && oldSession.IsConnected && !ReferenceEquals(oldSession, verifiedDeadSession))
+                    {
+                        if (!oldSession.IsReady || attempt > 0)
+                        {
+                            return new ReserveSessionResult
+                            {
+                                Reserved = false,
+                                RejectReason = "[WARN] Rejected duplicate client from " + remoteEp + " while active session from " + (oldRemoteEp ?? "unknown") + " is connected."
+                            };
+                        }
+                        needProbe = true;
+                    }
+                    else
+                    {
+                        replacedConnected = oldSession != null && oldSession.IsReady;
+                        _activeSession = newSession;
+                        _activeSessionRemoteEp = remoteEp;
+                    }
                 }
 
-                replacedConnectedSession = oldSession != null && oldSession.IsReady;
-                _activeSession = newSession;
-                _activeSessionRemoteEp = remoteEp;
+                if (needProbe)
+                {
+                    bool alive = await oldSession.ProbeAliveAsync(_sessionProbeTimeoutMs, ct).ConfigureAwait(false);
+                    if (alive)
+                    {
+                        return new ReserveSessionResult
+                        {
+                            Reserved = false,
+                            RejectReason = "[WARN] Rejected duplicate client from " + remoteEp + " while active session from " + (oldRemoteEp ?? "unknown") + " is connected."
+                        };
+                    }
+                    verifiedDeadSession = oldSession;
+                    continue;
+                }
+
+                if (oldSession != null)
+                {
+                    _log(ReferenceEquals(oldSession, verifiedDeadSession)
+                        ? "[WARN] Replaced unresponsive session: " + (oldRemoteEp ?? "unknown") + " -> " + remoteEp
+                        : "[WARN] Session replaced: " + (oldRemoteEp ?? "unknown") + " -> " + remoteEp);
+                    oldSession.Abort();
+                }
+
+                return new ReserveSessionResult
+                {
+                    Reserved = true,
+                    ReplacedConnectedSession = replacedConnected
+                };
             }
 
-            if (oldSession != null)
+            return new ReserveSessionResult
             {
-                _log("[WARN] Session replaced: " + (oldRemoteEp ?? "unknown") + " -> " + remoteEp);
-                oldSession.Abort();
-            }
-            return true;
+                Reserved = false,
+                RejectReason = "[WARN] Rejected duplicate client from " + remoteEp + " while another session is active."
+            };
         }
 
         private bool TryMarkSessionReady(TunnelSession session)

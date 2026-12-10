@@ -52,6 +52,7 @@ namespace CuaLink.Tests
             yield return TestCase.Sync("Tunnel_SessionRejectsDuplicateRegister_AndAbortDisposesControlStream", Tunnel_SessionRejectsDuplicateRegister_AndAbortDisposesControlStream);
             yield return TestCase.Async("Tunnel_ReadFrame_RejectsOversizedControlFrame", Tunnel_ReadFrame_RejectsOversizedControlFrame);
             yield return TestCase.Async("Tunnel_DifferentIpClient_ReceivesBusyAndKeepsExistingHealthy", Tunnel_DifferentIpClient_ReceivesBusyAndKeepsExistingHealthy);
+            yield return TestCase.Async("Tunnel_HalfOpenDeadSession_ReplacedPromptlyOnReconnect", Tunnel_HalfOpenDeadSession_ReplacedPromptlyOnReconnect);
             yield return TestCase.Async("Tunnel_OversizedTokenRejected_AndAbortBarrierPreventsOrphanStreams", Tunnel_OversizedTokenRejected_AndAbortBarrierPreventsOrphanStreams);
         }
 
@@ -1385,6 +1386,64 @@ namespace CuaLink.Tests
                     var payload = Encoding.UTF8.GetBytes("client1-still-healthy");
                     var echoed = await TestUtil.EchoRoundTripAsync(server.BoundForwardPort, payload);
                     TestUtil.Assert(payload.SequenceEqual(echoed), "Existing client1 session must stay healthy after Busy rejection");
+                }
+            }
+        }
+
+        private static async Task Tunnel_HalfOpenDeadSession_ReplacedPromptlyOnReconnect()
+        {
+            var token = CuaLinkUtil.GenerateToken();
+            var tokenBytes = Encoding.UTF8.GetBytes(token);
+
+            using (var echo = new MockEchoServer())
+            using (var server = new ReverseTunnelServer(
+                0,
+                0,
+                token,
+                TestUtil.TestCert,
+                null,
+                null,
+                authTimeoutMs: 2500,
+                readIdleTimeoutMs: 15000,
+                sessionProbeTimeoutMs: 300))
+            {
+                server.Start();
+
+                // Simulate a half-open zombie peer: authenticates, then never replies to Ping frames.
+                using (var zombie = new TcpClient())
+                using (var wl = new SemaphoreSlim(1, 1))
+                {
+                    await zombie.ConnectAsync(IPAddress.Loopback, server.BoundControlPort);
+                    using (var ssl = await TunnelTls.AuthenticateClientAsync(zombie, "127.0.0.1", TestUtil.TestCertSha256, 2000, CancellationToken.None))
+                    {
+                        await TunnelProtocol.WriteFrameAsync(ssl, wl, TunnelFrameType.Auth, 0, tokenBytes, 0, tokenBytes.Length, CancellationToken.None);
+                        var authResp = await TunnelProtocol.ReadFrameWithTimeoutAsync(zombie, ssl, 2000, CancellationToken.None);
+                        TestUtil.Assert(authResp.HasValue && authResp.Value.Type == TunnelFrameType.AuthOk, "Zombie session should authenticate");
+                        await TestUtil.WaitUntilAsync(() => server.IsClientConnected, 2000, "zombie connected");
+
+                        // Reconnecting real client must replace the unresponsive zombie in ~sessionProbeTimeoutMs (not 15s readIdleTimeoutMs).
+                        var sw = System.Diagnostics.Stopwatch.StartNew();
+                        int reconnected = 0;
+                        using (var realClient = new ReverseTunnelClient(
+                            "127.0.0.1",
+                            server.BoundControlPort,
+                            echo.Port,
+                            token,
+                            TestUtil.TestCertSha256,
+                            null,
+                            c => { if (c) Volatile.Write(ref reconnected, 1); },
+                            reconnectDelayMs: 5000))
+                        {
+                            realClient.Start();
+                            await TestUtil.WaitUntilAsync(() => Volatile.Read(ref reconnected) == 1 && server.IsClientConnected, 4000, "real client replaces zombie");
+                            sw.Stop();
+                            TestUtil.Assert(sw.ElapsedMilliseconds < 4000, "Replacement should happen promptly via liveness probe, took " + sw.ElapsedMilliseconds + "ms");
+
+                            var payload = Encoding.UTF8.GetBytes("replaced-zombie-ok");
+                            var echoed = await TestUtil.EchoRoundTripAsync(server.BoundForwardPort, payload);
+                            TestUtil.Assert(payload.SequenceEqual(echoed), "Echo after zombie replacement mismatch");
+                        }
+                    }
                 }
             }
         }

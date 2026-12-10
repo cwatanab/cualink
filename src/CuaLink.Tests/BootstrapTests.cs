@@ -195,8 +195,11 @@ namespace CuaLink.Tests
         {
             using (var f = StartFixture())
             {
-                var r = await HttpGetAsync(f.Port, "/" + f.Service.Pin);
-                TestUtil.Assert(r.Status == 200, "Stage 1 should be 200, got " + r.Status);
+                var plain = await HttpGetAsync(f.Port, "/" + f.Service.Pin);
+                TestUtil.Assert(plain.Status == 400, "Plain HTTP Stage 1 must be rejected with 400, got " + plain.Status);
+
+                var r = await HttpsGetAsync(f.Port, "/" + f.Service.Pin);
+                TestUtil.Assert(r.Status == 200, "Stage 1 over TLS should be 200, got " + r.Status);
                 var script = Encoding.UTF8.GetString(r.Body);
                 TestUtil.Assert(script.Contains("$pin='" + f.Service.Pin + "'"), "Script should embed the PIN");
                 TestUtil.Assert(script.Contains(f.Service.BundleSha256), "Script should embed BundleSha256");
@@ -205,11 +208,13 @@ namespace CuaLink.Tests
                 TestUtil.Assert(!script.Contains(f.Config.Token), "Script must not contain Token");
                 TestUtil.Assert(!script.Contains(f.Config.TunnelToken), "Script must not contain TunnelToken");
 
-                var r2 = await HttpGetAsync(f.Port, "/" + f.Service.Pin + "/");
-                TestUtil.Assert(r2.Status == 200, "Stage 1 with trailing slash should be 200");
+                var r2 = await HttpsGetAsync(f.Port, "/" + f.Service.Pin + "/");
+                TestUtil.Assert(r2.Status == 200, "Stage 1 over TLS with trailing slash should be 200");
 
-                var r3 = await HttpsGetAsync(f.Port, "/" + f.Service.Pin);
-                TestUtil.Assert(r3.Status == 200, "Stage 1 over HTTPS should be 200");
+                var oneLiner = BootstrapService.BuildOneLiner("127.0.0.1", f.Port, f.Service.Pin, TestUtil.TestCertSha256);
+                TestUtil.Assert(oneLiner.Contains(TestUtil.TestCertSha256), "One-liner should pin host cert SHA-256");
+                TestUtil.Assert(!oneLiner.Contains("\""), "One-liner must not contain double quotes");
+                TestUtil.Assert(!oneLiner.Contains("http://"), "One-liner must not use plaintext http://");
 
                 TestUtil.Assert(BootstrapService.ResolveHost("evil';calc;'", IPAddress.Parse("10.1.2.3")) == "10.1.2.3", "Unsafe Host header falls back to local address");
                 TestUtil.Assert(BootstrapService.ResolveHost("my-host.local:9000", null) == "my-host.local", "Port is stripped from Host header");
@@ -300,7 +305,7 @@ namespace CuaLink.Tests
             using (var f = StartFixture(withEcho: true))
             {
                 var pin = f.Service.Pin;
-                TestUtil.Assert((await HttpGetAsync(f.Port, "/" + pin)).Status == 200, "Stage 1");
+                TestUtil.Assert((await HttpsGetAsync(f.Port, "/" + pin)).Status == 200, "Stage 1");
                 TestUtil.Assert((await HttpsGetAsync(f.Port, "/" + pin + "/bundle.zip")).Status == 200, "Stage 2");
                 var cfg = await BootstrapService.FetchConfigAsync("127.0.0.1", f.Port, TestUtil.TestCertSha256, pin, 5000, CancellationToken.None);
 
@@ -330,7 +335,7 @@ namespace CuaLink.Tests
             {
                 for (int i = 0; i < 3; i++)
                 {
-                    TestUtil.Assert((await HttpGetAsync(f.Port, "/" + f.Service.Pin)).Status == 200, "Stage 1 repeat " + i);
+                    TestUtil.Assert((await HttpsGetAsync(f.Port, "/" + f.Service.Pin)).Status == 200, "Stage 1 repeat " + i);
                     var b = await HttpsGetAsync(f.Port, "/" + f.Service.Pin + "/bundle.zip");
                     TestUtil.Assert(b.Status == 200 && Sha256Hex(b.Body) == f.Service.BundleSha256, "Stage 2 repeat " + i);
                 }
@@ -345,23 +350,27 @@ namespace CuaLink.Tests
             using (var f = StartFixture())
             {
                 var pin = f.Service.Pin;
+                var wrong = WrongPin(pin);
+                // Plaintext HTTP requests are rejected with 400 and do not consume PIN attempts.
+                TestUtil.Assert((await HttpGetAsync(f.Port, "/" + wrong)).Status == 400, "Plaintext wrong PIN should return 400");
+                TestUtil.Assert(f.Service.State == BootstrapState.Active, "Plaintext 400 must not count toward lockout");
+
                 foreach (var p in new[] { "/favicon.ico", "/", "/abc", "/12345", "/1234567", "/favicon.ico", "/robots.txt" })
                 {
-                    var r = await HttpGetAsync(f.Port, p);
+                    var r = await HttpsGetAsync(f.Port, p);
                     TestUtil.Assert(r.Status == 404, "Non-PIN path " + p + " should be 404, got " + r.Status);
                 }
-                var unknownSub = await HttpGetAsync(f.Port, "/" + pin + "/nope");
+                var unknownSub = await HttpsGetAsync(f.Port, "/" + pin + "/nope");
                 TestUtil.Assert(unknownSub.Status == 404, "Unknown sub-path with valid PIN should be 404");
                 TestUtil.Assert(f.Service.State == BootstrapState.Active, "404s must not count toward lockout");
 
-                var wrong = WrongPin(pin);
                 for (int i = 0; i < BootstrapService.MaxPinFailures; i++)
                 {
-                    var r = await HttpGetAsync(f.Port, "/" + wrong + (i % 2 == 0 ? "" : "/config"));
+                    var r = await HttpsGetAsync(f.Port, "/" + wrong + (i % 2 == 0 ? "" : "/config"));
                     TestUtil.Assert(r.Status == 403, "Wrong PIN should be 403");
                 }
                 TestUtil.Assert(f.Service.State == BootstrapState.LockedOut, "Should be locked out after 5 failures");
-                TestUtil.Assert((await HttpGetAsync(f.Port, "/" + pin)).Status == 403, "Correct PIN after lockout should be 403");
+                TestUtil.Assert((await HttpsGetAsync(f.Port, "/" + pin)).Status == 403, "Correct PIN after lockout should be 403");
                 TestUtil.Assert((await HttpsGetAsync(f.Port, "/" + pin + "/config")).Status == 403, "Config after lockout should be 403");
                 TestUtil.Assert((await HttpGetAsync(f.Port, "/favicon.ico")).Status == 403, "Everything after lockout should be 403");
             }
@@ -833,9 +842,9 @@ namespace CuaLink.Tests
 
         // ---------- §8-14 ----------
 
-        private static async Task<string> RunStage1Async(int port, string pin, string tempDir)
+        private static async Task<string> RunStage1Async(int port, string pin, string certSha256, string tempDir)
         {
-            var oneLiner = BootstrapService.BuildOneLiner("127.0.0.1", port, pin);
+            var oneLiner = BootstrapService.BuildOneLiner("127.0.0.1", port, pin, certSha256);
             var psi = new ProcessStartInfo(
                 Path.Combine(Environment.SystemDirectory, "WindowsPowerShell", "v1.0", "powershell.exe"),
                 "-NoProfile -NonInteractive -ExecutionPolicy Bypass -Command \"" + oneLiner + "\"")
@@ -875,7 +884,7 @@ namespace CuaLink.Tests
                 using (var f = StartFixture())
                 {
                     f.Service.LaunchCommandOverride = "[IO.File]::WriteAllText((Join-Path $dir 'launched.txt'),($al -join ' '))";
-                    var output = await RunStage1Async(f.Port, f.Service.Pin, temp);
+                    var output = await RunStage1Async(f.Port, f.Service.Pin, TestUtil.TestCertSha256, temp);
 
                     var dirs = Directory.GetDirectories(temp, "cualink-boot-*");
                     TestUtil.Assert(dirs.Length == 1, "Expected one extracted folder. Output:\n" + output);
@@ -911,11 +920,11 @@ namespace CuaLink.Tests
                 using (var f = StartFixture())
                 {
                     f.Service.LaunchCommandOverride = "throw 'simulated UAC cancel'";
-                    var output = await RunStage1Async(f.Port, f.Service.Pin, temp);
+                    var output = await RunStage1Async(f.Port, f.Service.Pin, TestUtil.TestCertSha256, temp);
                     TestUtil.Assert(output.Contains("simulated UAC cancel"), "Error should be shown. Output:\n" + output);
                     TestUtil.Assert(Directory.GetDirectories(temp, "cualink-boot-*").Length == 0, "Folder should be rolled back");
 
-                    // Wrong certificate pin: Stage 2 must fail and roll back.
+                    // Wrong certificate pin at Stage 1: pinned TLS handshake must reject before executing any script.
                     int otherPort = GetFreePort();
                     var otherCfg = new CuaLinkConfig
                     {
@@ -925,15 +934,15 @@ namespace CuaLink.Tests
                         TunnelToken = CuaLinkUtil.GenerateToken(),
                         HostCertSha256 = TestUtil.TestCertSha256
                     };
-                    // The script pins TestCertSha256, but this server presents a different certificate.
+                    // One-liner pins TestCertSha256, but this server presents a different certificate.
                     var otherSvc = BootstrapService.Create(f.BundleDir, otherCfg, TestUtil.TestCertSha256, null);
                     otherSvc.LaunchCommandOverride = "[IO.File]::WriteAllText((Join-Path $dir 'launched.txt'),'x')";
                     using (var other = new ReverseTunnelServer(otherPort, 0, otherCfg.TunnelToken, TunnelTls.CreateEphemeralTestCertificate(out _), null, null, bootstrap: otherSvc))
                     {
                         other.Start();
-                        var out2 = await RunStage1Async(otherPort, otherSvc.Pin, temp);
-                        TestUtil.Assert(out2.Contains("Error"), "Pin mismatch should show an error. Output:\n" + out2);
-                        TestUtil.Assert(Directory.GetDirectories(temp, "cualink-boot-*").Length == 0, "Folder should be rolled back after pin mismatch");
+                        var out2 = await RunStage1Async(otherPort, otherSvc.Pin, TestUtil.TestCertSha256, temp);
+                        TestUtil.Assert(out2.Length > 0, "Pin mismatch should emit an error. Output:\n" + out2);
+                        TestUtil.Assert(Directory.GetDirectories(temp, "cualink-boot-*").Length == 0, "No boot folder should exist after Stage 1 pin mismatch");
                     }
                 }
             }
@@ -982,7 +991,7 @@ namespace CuaLink.Tests
                 using (var server = new ReverseTunnelServer(port, 0, cfg.TunnelToken, TestUtil.TestCert, null, null, bootstrap: svc))
                 {
                     server.Start();
-                    var output = await RunStage1Async(port, svc.Pin, temp);
+                    var output = await RunStage1Async(port, svc.Pin, TestUtil.TestCertSha256, temp);
                     TestUtil.Assert(output.Contains("Unexpected bundle entry"), "Traversal entry should be rejected. Output:\n" + output);
                     TestUtil.Assert(!File.Exists(Path.Combine(temp, "escape.txt")), "Traversal entry must not write outside the boot directory");
                     TestUtil.Assert(!File.Exists(launchMarker), "Client must not launch after rejected bundle");
@@ -1001,10 +1010,10 @@ namespace CuaLink.Tests
             {
                 for (int i = 0; i < 20; i++)
                 {
-                    var r = await HttpGetAsync(f.Port, "/favicon.ico");
-                    TestUtil.Assert(r.Status == 404, "Rapid sequential request #" + i + " should return 404, got " + r.Status);
+                    var r = await HttpsGetAsync(f.Port, "/favicon.ico");
+                    TestUtil.Assert(r.Status == 404, "Rapid sequential TLS request #" + i + " should return 404, got " + r.Status);
                 }
-                var stage1 = await HttpGetAsync(f.Port, "/" + f.Service.Pin);
+                var stage1 = await HttpsGetAsync(f.Port, "/" + f.Service.Pin);
                 TestUtil.Assert(stage1.Status == 200, "Stage 1 should succeed after rapid sequential requests");
             }
         }
