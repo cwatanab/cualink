@@ -83,7 +83,7 @@ namespace CuaLink.Shared
 
                 if (adminOnlyAcl)
                 {
-                    if (!CuaLinkUtil.RestrictAdminOnlyAcl(dirPath, isDirectory: true, out string aclErr))
+                    if (!SafeFileOps.RestrictAdminOnlyAcl(dirPath, isDirectory: true, out string aclErr))
                         throw new UnauthorizedAccessException("Failed to apply admin-only ACL on runtime directory (" + aclErr + "): " + dirPath);
                     if (!SafeFileOps.ArePathAndAncestorsAdminOnlyWritable(dirPath, out string verifyReason))
                         throw new UnauthorizedAccessException("Runtime directory failed admin-only ACL verification (" + verifyReason + "): " + dirPath);

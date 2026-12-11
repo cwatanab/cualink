@@ -100,19 +100,9 @@ namespace CuaLink.Shared
             return "cualink-" + GenerateRandomHex(32);
         }
 
-        internal static bool RestrictOwnerOnlyAcl(string path, bool isDirectory)
-        {
-            return SafeFileOps.RestrictOwnerOnlyAcl(path, isDirectory, out _);
-        }
-
         internal static bool RestrictOwnerOnlyAcl(string path, bool isDirectory, out string error)
         {
             return SafeFileOps.RestrictOwnerOnlyAcl(path, isDirectory, out error);
-        }
-
-        internal static bool RestrictAdminOnlyAcl(string path, bool isDirectory, out string error)
-        {
-            return SafeFileOps.RestrictAdminOnlyAcl(path, isDirectory, out error);
         }
 
         public static string BuildMcpConfigJson(int mcpForwardPort, string token)

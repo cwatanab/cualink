@@ -77,30 +77,28 @@ namespace CuaLink.Shared
             created = false;
             if (!regenerate && File.Exists(pfxPath))
             {
-                var loaded = LoadPfxCertificate(pfxPath, out bool wasDpapiProtected);
-                if (!wasDpapiProtected)
+                var loaded = LoadPfxCertificate(pfxPath, out bool wasDpapiProtected, out byte[] legacyRaw);
+                bool migrated = false;
+                if (!wasDpapiProtected && legacyRaw != null)
                 {
-                    // Transparently migrate legacy plaintext empty-password PFX files to DPAPI-protected storage.
+                    // Transparently migrate legacy plaintext empty-password PFX files using the already-validated bytes.
                     try
                     {
-                        byte[] legacyRaw = File.ReadAllBytes(pfxPath);
-                        try
-                        {
-                            WriteProtectedPfxAtomic(pfxPath, legacyRaw, warn);
-                            log?.Invoke("Migrated host TLS certificate to DPAPI-protected storage: " + pfxPath);
-                        }
-                        finally
-                        {
-                            Array.Clear(legacyRaw, 0, legacyRaw.Length);
-                        }
+                        WriteProtectedPfxAtomic(pfxPath, legacyRaw, warn);
+                        migrated = true;
+                        log?.Invoke("Migrated host TLS certificate to DPAPI-protected storage: " + pfxPath);
                     }
                     catch (Exception ex)
                     {
                         warn("Could not migrate legacy host TLS certificate to DPAPI-protected storage: " + ex.Message);
                     }
+                    finally
+                    {
+                        Array.Clear(legacyRaw, 0, legacyRaw.Length);
+                    }
                 }
 
-                if (!CuaLinkUtil.RestrictOwnerOnlyAcl(pfxPath, isDirectory: false, out string aclErr))
+                if (!migrated && !CuaLinkUtil.RestrictOwnerOnlyAcl(pfxPath, isDirectory: false, out string aclErr))
                     warn("Could not restrict ACL on host TLS certificate (" + pfxPath + "): " + aclErr);
 
                 fingerprint = ComputeSha256Fingerprint(loaded);
@@ -175,15 +173,18 @@ namespace CuaLink.Shared
 
         public static X509Certificate2 LoadPfxCertificate(string pfxPath)
         {
-            return LoadPfxCertificate(pfxPath, out _);
+            var cert = LoadPfxCertificate(pfxPath, out _, out byte[] legacyRaw);
+            if (legacyRaw != null) Array.Clear(legacyRaw, 0, legacyRaw.Length);
+            return cert;
         }
 
-        internal static X509Certificate2 LoadPfxCertificate(string pfxPath, out bool wasDpapiProtected)
+        internal static X509Certificate2 LoadPfxCertificate(string pfxPath, out bool wasDpapiProtected, out byte[] legacyRawBytes)
         {
             if (string.IsNullOrWhiteSpace(pfxPath))
                 throw new ArgumentException("PFX path must not be empty.", nameof(pfxPath));
 
             wasDpapiProtected = false;
+            legacyRawBytes = null;
             byte[] fileBytes;
             using (var fs = new FileStream(pfxPath, FileMode.Open, FileAccess.Read, FileShare.Read))
             {
@@ -235,6 +236,8 @@ namespace CuaLink.Shared
                     cert.Dispose();
                     throw new CryptographicException("Host certificate PFX does not contain a private key: " + pfxPath);
                 }
+                if (!wasDpapiProtected)
+                    legacyRawBytes = (byte[])fileBytes.Clone();
                 return cert;
             }
             finally

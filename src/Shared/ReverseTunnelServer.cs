@@ -227,7 +227,7 @@ namespace CuaLink.Shared
                         if (first == 'G')
                         {
                             // Reject plaintext HTTP immediately while remaining bounded by _pendingAuthCount (no bootstrap slot, no 2s drain).
-                            await bootstrap.WriteImmediatePlaintextRejectAsync(client, initialWrapped, preAuthCt).ConfigureAwait(false);
+                            await bootstrap.WriteImmediateRejectAsync(client, initialWrapped, preAuthCt).ConfigureAwait(false);
                             return;
                         }
                         if (first != 0x16)
@@ -260,7 +260,7 @@ namespace CuaLink.Shared
                         {
                             if (bootstrap.State != BootstrapState.Active)
                             {
-                                await bootstrap.WriteImmediatePlaintextRejectAsync(client, wrapped, preAuthCt).ConfigureAwait(false);
+                                await bootstrap.WriteImmediateRejectAsync(client, wrapped, preAuthCt).ConfigureAwait(false);
                                 return;
                             }
                             releasePendingAuthOnce();

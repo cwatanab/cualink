@@ -186,7 +186,7 @@ namespace CuaLinkClient
                     }
 
                     if (ephemeral)
-                        VerifyEphemeralDriverHashes(baseDir, driverPath, config);
+                        SafeFileOps.VerifyEphemeralDriverHashes(baseDir, driverPath, config);
 
                     var runId = CuaLinkUtil.GenerateRandomHex(8);
                     runtimeDir = RuntimeDirectoryManager.CreateAndLock(baseDir, runId, out runtimeLock, CliLogger.Info);
@@ -332,26 +332,6 @@ namespace CuaLinkClient
             }
 
             return Volatile.Read(ref exitCode);
-        }
-
-        private static void VerifyEphemeralDriverHashes(string baseDir, string driverPath, CuaLinkConfig config)
-        {
-            if (TunnelTls.IsValidFingerprint(config.ExpectedDriverSha256))
-            {
-                var actual = SafeFileOps.ComputeFileSha256Hex(driverPath);
-                if (!string.Equals(actual, config.ExpectedDriverSha256, StringComparison.OrdinalIgnoreCase))
-                    throw new InvalidOperationException("cua-driver.exe SHA-256 verification failed.");
-            }
-
-            if (TunnelTls.IsValidFingerprint(config.ExpectedDriverUiaSha256))
-            {
-                var uiaPath = Path.Combine(baseDir, "cua-driver-uia.exe");
-                if (!File.Exists(uiaPath))
-                    throw new FileNotFoundException("cua-driver-uia.exe not found for integrity verification: " + uiaPath);
-                var actualUia = SafeFileOps.ComputeFileSha256Hex(uiaPath);
-                if (!string.Equals(actualUia, config.ExpectedDriverUiaSha256, StringComparison.OrdinalIgnoreCase))
-                    throw new InvalidOperationException("cua-driver-uia.exe SHA-256 verification failed.");
-            }
         }
 
         private static ProcessStartInfo BuildDriverStartInfo(

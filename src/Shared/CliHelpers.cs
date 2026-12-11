@@ -89,12 +89,19 @@ namespace CuaLink.Shared
                     if (batch.Count == 0 && dropped == 0)
                         break;
 
-                    lock (LockObj)
+                    try
                     {
-                        for (int i = 0; i < batch.Count; i++)
-                            Console.WriteLine(batch[i]);
-                        if (dropped > 0)
-                            Console.WriteLine(FormatLine("suppressed " + dropped.ToString(CultureInfo.InvariantCulture) + " debug log line" + (dropped == 1 ? "" : "s") + " (queue full)", true, true));
+                        lock (LockObj)
+                        {
+                            for (int i = 0; i < batch.Count; i++)
+                                Console.WriteLine(batch[i]);
+                            if (dropped > 0)
+                                Console.WriteLine(FormatLine("suppressed " + dropped.ToString(CultureInfo.InvariantCulture) + " debug log line" + (dropped == 1 ? "" : "s") + " (queue full)", true, true));
+                        }
+                    }
+                    catch
+                    {
+                        // Never let a broken stdout pipe crash the host/client process from the debug logger thread.
                     }
                 }
             }

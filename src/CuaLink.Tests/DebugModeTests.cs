@@ -33,6 +33,7 @@ namespace CuaLink.Tests
             yield return TestCase.Sync("McpInspector_FiltersC1ControlsAndArgKeyInjection", McpInspector_FiltersC1ControlsAndArgKeyInjection);
             yield return TestCase.Sync("McpInspector_InvalidHeadersChunkCrLfAndSanitizeEdgeCases", McpInspector_InvalidHeadersChunkCrLfAndSanitizeEdgeCases);
             yield return TestCase.Sync("Security_McpInspector_RateLimitsPipelinedFlood", Security_McpInspector_RateLimitsPipelinedFlood);
+            yield return TestCase.Async("Security_CliLogger_Debug_HandlesBrokenStdoutAndQueueOverflow", Security_CliLogger_Debug_HandlesBrokenStdoutAndQueueOverflow);
         }
 
         private static void FeedInChunks(Action<byte[], int, int> feed, byte[] data, int chunkSize)
@@ -734,6 +735,44 @@ namespace CuaLink.Tests
                 "Pipelined HTTP flood must be capped to <= " + (McpStreamInspector.MaxLogsPerFeed + 1) + " lines, got " + logs.Count);
             TestUtil.Assert(logs.Any(l => l.Contains("suppressed")),
                 "Rate-limited inspector must emit a suppression summary line");
+        }
+
+        private sealed class ThrowingTextWriter : TextWriter
+        {
+            public override Encoding Encoding => Encoding.UTF8;
+            public override void WriteLine(string value) => throw new IOException("Broken stdout pipe");
+        }
+
+        private sealed class CapturingTextWriter : TextWriter
+        {
+            private readonly ConcurrentQueue<string> _lines = new ConcurrentQueue<string>();
+            public override Encoding Encoding => Encoding.UTF8;
+            public override void WriteLine(string value) { if (value != null) _lines.Enqueue(value); }
+            public bool Contains(string needle) => _lines.Any(l => l.Contains(needle));
+        }
+
+        private static async Task Security_CliLogger_Debug_HandlesBrokenStdoutAndQueueOverflow()
+        {
+            var originalOut = Console.Out;
+            try
+            {
+                // Simulate broken stdout pipe during a burst exceeding the 512-line queue cap.
+                Console.SetOut(new ThrowingTextWriter());
+                for (int i = 0; i < 600; i++)
+                    CliLogger.Debug("burst-line-" + i);
+                await Task.Delay(150);
+
+                // Restore a healthy writer and verify the background thread survived and still flushes new lines.
+                var capture = new CapturingTextWriter();
+                Console.SetOut(capture);
+                var marker = "debug-worker-alive-" + CuaLinkUtil.GenerateRandomHex(6);
+                CliLogger.Debug(marker);
+                await TestUtil.WaitUntilAsync(() => capture.Contains(marker), 2000, "CliLogger.Debug worker must survive IOException");
+            }
+            finally
+            {
+                Console.SetOut(originalOut);
+            }
         }
     }
 }

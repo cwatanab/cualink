@@ -71,13 +71,6 @@ namespace CuaLink.Shared
             return security;
         }
 
-        public static FileSecurity BuildAdminOnlyFileSecurity()
-        {
-            var security = new FileSecurity();
-            PopulateAdminOnlyRules(security, InheritanceFlags.None);
-            return security;
-        }
-
         public static DirectorySecurity BuildAdminOnlyDirectorySecurity()
         {
             var security = new DirectorySecurity();
@@ -113,28 +106,15 @@ namespace CuaLink.Shared
 
         public static bool RestrictOwnerOnlyAcl(string path, bool isDirectory, out string error)
         {
-            error = null;
-            if (string.IsNullOrWhiteSpace(path))
-            {
-                error = "Path is empty.";
-                return false;
-            }
-            try
-            {
-                if (isDirectory)
-                    Directory.SetAccessControl(path, BuildOwnerOnlyDirectorySecurity());
-                else
-                    File.SetAccessControl(path, BuildOwnerOnlyFileSecurity());
-                return true;
-            }
-            catch (Exception ex)
-            {
-                error = ex.Message;
-                return false;
-            }
+            return RestrictAcl(path, isDirectory, adminOnly: false, out error);
         }
 
         public static bool RestrictAdminOnlyAcl(string path, bool isDirectory, out string error)
+        {
+            return RestrictAcl(path, isDirectory, adminOnly: true, out error);
+        }
+
+        private static bool RestrictAcl(string path, bool isDirectory, bool adminOnly, out string error)
         {
             error = null;
             if (string.IsNullOrWhiteSpace(path))
@@ -145,9 +125,18 @@ namespace CuaLink.Shared
             try
             {
                 if (isDirectory)
-                    Directory.SetAccessControl(path, BuildAdminOnlyDirectorySecurity());
+                {
+                    Directory.SetAccessControl(path, adminOnly ? BuildAdminOnlyDirectorySecurity() : BuildOwnerOnlyDirectorySecurity());
+                }
                 else
-                    File.SetAccessControl(path, BuildAdminOnlyFileSecurity());
+                {
+                    var security = new FileSecurity();
+                    if (adminOnly)
+                        PopulateAdminOnlyRules(security, InheritanceFlags.None);
+                    else
+                        PopulateOwnerOnlyRules(security, InheritanceFlags.None);
+                    File.SetAccessControl(path, security);
+                }
                 return true;
             }
             catch (Exception ex)
@@ -238,33 +227,11 @@ namespace CuaLink.Shared
                     return false;
                 }
 
-                var disallowedMask = requireNoWriteForNonAdmin ? WriteOrModifyRights : AncestorHijackRights;
                 var rules = acl.GetAccessRules(includeExplicit: true, includeInherited: true, targetType: typeof(SecurityIdentifier));
-                foreach (FileSystemAccessRule rule in rules)
+                if (HasNonAdminDisallowedRule(rules, requireNoWriteForNonAdmin, out string offendingSid))
                 {
-                    if (rule.AccessControlType != AccessControlType.Allow)
-                        continue;
-
-                    bool isInheritOnly = (rule.PropagationFlags & PropagationFlags.InheritOnly) != 0;
-                    if (isInheritOnly)
-                    {
-                        // On ancestors (e.g. C:\ or C:\ProgramData), InheritOnly rules (such as CREATOR OWNER)
-                        // do not grant rights on the ancestor itself. On the target directory itself,
-                        // disallow non-admin InheritOnly write rules too so child objects cannot be hijacked.
-                        if (!requireNoWriteForNonAdmin)
-                            continue;
-                        if (rule.IdentityReference is SecurityIdentifier sid && sid.Equals(CreatorOwnerSid))
-                            continue;
-                    }
-
-                    if (IsAdminOrSystemSid(rule.IdentityReference))
-                        continue;
-
-                    if ((rule.FileSystemRights & disallowedMask) != 0)
-                    {
-                        reason = "non-admin write/delete permission (" + rule.IdentityReference + ") on: " + dir;
-                        return false;
-                    }
+                    reason = "non-admin write/delete permission (" + offendingSid + ") on: " + dir;
+                    return false;
                 }
 
                 return true;
@@ -274,6 +241,39 @@ namespace CuaLink.Shared
                 reason = "ACL verification failed for " + dir + ": " + ex.Message;
                 return false;
             }
+        }
+
+        internal static bool HasNonAdminDisallowedRule(AuthorizationRuleCollection rules, bool requireNoWriteForNonAdmin, out string offendingPrincipal)
+        {
+            offendingPrincipal = null;
+            var disallowedMask = requireNoWriteForNonAdmin ? WriteOrModifyRights : AncestorHijackRights;
+            foreach (FileSystemAccessRule rule in rules)
+            {
+                if (rule.AccessControlType != AccessControlType.Allow)
+                    continue;
+
+                bool isInheritOnly = (rule.PropagationFlags & PropagationFlags.InheritOnly) != 0;
+                if (isInheritOnly)
+                {
+                    // On ancestors (e.g. C:\ or C:\ProgramData), InheritOnly rules (such as CREATOR OWNER)
+                    // do not grant rights on the ancestor itself. On the target directory itself,
+                    // disallow non-admin InheritOnly write rules too so child objects cannot be hijacked.
+                    if (!requireNoWriteForNonAdmin)
+                        continue;
+                    if (rule.IdentityReference is SecurityIdentifier sid && sid.Equals(CreatorOwnerSid))
+                        continue;
+                }
+
+                if (IsAdminOrSystemSid(rule.IdentityReference))
+                    continue;
+
+                if ((rule.FileSystemRights & disallowedMask) != 0)
+                {
+                    offendingPrincipal = rule.IdentityReference.Value;
+                    return true;
+                }
+            }
+            return false;
         }
 
         /// <summary>
@@ -410,7 +410,7 @@ namespace CuaLink.Shared
             }
         }
 
-        internal static string EnsureAdminOnlyHierarchy(string root, string subName)
+        private static string EnsureAdminOnlyHierarchy(string root, string subName)
         {
             EnsureSingleAdminOnlyDirectory(root);
             if (string.IsNullOrEmpty(subName))
@@ -452,6 +452,26 @@ namespace CuaLink.Shared
             using (var sha = SHA256.Create())
             {
                 return CuaLinkUtil.ToLowerHex(sha.ComputeHash(fs));
+            }
+        }
+
+        public static void VerifyEphemeralDriverHashes(string baseDir, string driverPath, CuaLinkConfig config)
+        {
+            if (TunnelTls.IsValidFingerprint(config.ExpectedDriverSha256))
+            {
+                var actual = ComputeFileSha256Hex(driverPath);
+                if (!string.Equals(actual, config.ExpectedDriverSha256, StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidOperationException("cua-driver.exe SHA-256 verification failed.");
+            }
+
+            if (TunnelTls.IsValidFingerprint(config.ExpectedDriverUiaSha256))
+            {
+                var uiaPath = Path.Combine(baseDir, "cua-driver-uia.exe");
+                if (!File.Exists(uiaPath))
+                    throw new FileNotFoundException("cua-driver-uia.exe not found for integrity verification: " + uiaPath);
+                var actualUia = ComputeFileSha256Hex(uiaPath);
+                if (!string.Equals(actualUia, config.ExpectedDriverUiaSha256, StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidOperationException("cua-driver-uia.exe SHA-256 verification failed.");
             }
         }
 

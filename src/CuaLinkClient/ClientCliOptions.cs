@@ -117,6 +117,11 @@ namespace CuaLinkClient
 
         public bool TryLoadEffectiveConfig(out CuaLinkConfig config, out string error, Action<string> log = null)
         {
+            return TryLoadEffectiveConfig(out config, out error, log, CuaLinkUtil.IsAdministrator());
+        }
+
+        internal bool TryLoadEffectiveConfig(out CuaLinkConfig config, out string error, Action<string> log, bool isAdmin)
+        {
             error = null;
             if (ConfigPathExplicit && !File.Exists(ConfigPath))
             {
@@ -133,7 +138,7 @@ namespace CuaLinkClient
                 }
                 else if (readableByOthers || writableByOthers)
                 {
-                    if (writableByOthers && CuaLinkUtil.IsAdministrator())
+                    if (writableByOthers && isAdmin)
                     {
                         config = new CuaLinkConfig();
                         error = "Refusing to load config file writable by other users while running elevated (" + ConfigPath + "): " + aclDetail + ".";

@@ -1,6 +1,8 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Security.AccessControl;
+using System.Security.Principal;
 using System.Text;
 using System.Threading.Tasks;
 using CuaLink.Shared;
@@ -32,6 +34,7 @@ namespace CuaLink.Tests
             yield return TestCase.Sync("McpConfigJson_StrictUnicodeEscapeHandling", McpConfigJson_StrictUnicodeEscapeHandling);
             yield return TestCase.Sync("McpConfigJson_BomWhitespaceAndLargeObjectOrder", McpConfigJson_BomWhitespaceAndLargeObjectOrder);
             yield return TestCase.Sync("HostService_ExtraShellGuards_AndDeleteCommandValidation", HostService_ExtraShellGuards_AndDeleteCommandValidation);
+            yield return TestCase.Sync("Security_ClientCliOptions_RefusesElevatedWritableConfig_AndTightensReadable", Security_ClientCliOptions_RefusesElevatedWritableConfig_AndTightensReadable);
         }
 
         private static void HostService_MatchesPort_AllPatterns()
@@ -538,6 +541,55 @@ namespace CuaLink.Tests
 
             string delBoth = HostService.BuildDeleteRuleCmdArguments(9000, true, true, @"C:\Windows\System32");
             TestUtil.Assert(delBoth.Contains(" && "), "Delete of multiple rules must chain with && so partial failures fail");
+        }
+
+        private static void Security_ClientCliOptions_RefusesElevatedWritableConfig_AndTightensReadable()
+        {
+            var dir = TestUtil.CreateTempDir();
+            try
+            {
+                var iniPath = Path.Combine(dir, CuaLinkConfig.ConfigFileName);
+                var src = new CuaLinkConfig
+                {
+                    HostAddress = "127.0.0.1",
+                    TunnelPort = 9000,
+                    LocalDriverPort = 8080,
+                    Token = CuaLinkUtil.GenerateToken(),
+                    TunnelToken = CuaLinkUtil.GenerateToken(),
+                    HostCertSha256 = TestUtil.TestCertSha256
+                };
+                src.Save(iniPath);
+
+                var usersSid = new SecurityIdentifier(WellKnownSidType.BuiltinUsersSid, null);
+
+                // 1) Elevated load must refuse a file writable by other users BEFORE modifying its ACL.
+                var writableAcl = File.GetAccessControl(iniPath);
+                writableAcl.AddAccessRule(new FileSystemAccessRule(usersSid, FileSystemRights.WriteData, AccessControlType.Allow));
+                File.SetAccessControl(iniPath, writableAcl);
+
+                TestUtil.Assert(ClientCliOptions.TryParse(new[] { "-c", iniPath }, dir, out var opts, out _), "Parse -c");
+                var logs = new List<string>();
+                TestUtil.Assert(!opts.TryLoadEffectiveConfig(out _, out string err, logs.Add, isAdmin: true),
+                    "Elevated load must reject config file writable by other users");
+                TestUtil.Assert(err != null && err.Contains("writable by other users"), "Unexpected error: " + err);
+                TestUtil.Assert(SafeFileOps.CheckConfigFilePermissions(iniPath, out _, out bool stillWritable, out _) && stillWritable,
+                    "Elevated rejection must not silently overwrite the file DACL before failing");
+
+                // 2) Readable-only by BuiltinUsers (not writable) should be tightened and loaded cleanly.
+                var readableOnlyAcl = SafeFileOps.BuildOwnerOnlyFileSecurity();
+                readableOnlyAcl.AddAccessRule(new FileSystemAccessRule(usersSid, FileSystemRights.ReadData, AccessControlType.Allow));
+                File.SetAccessControl(iniPath, readableOnlyAcl);
+
+                TestUtil.Assert(opts.TryLoadEffectiveConfig(out var loaded, out string readErr, logs.Add, isAdmin: true),
+                    "Readable-only config should auto-tighten and load: " + readErr);
+                TestUtil.Assert(loaded.Token == src.Token, "Loaded token mismatch");
+                TestUtil.Assert(SafeFileOps.CheckConfigFilePermissions(iniPath, out bool readAfter, out bool writeAfter, out _) && !readAfter && !writeAfter,
+                    "Auto-tighten must remove BuiltinUsers read access");
+            }
+            finally
+            {
+                CuaLinkUtil.DeleteDirectoryForcefully(dir);
+            }
         }
     }
 }

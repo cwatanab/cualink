@@ -1065,6 +1065,8 @@ namespace CuaLink.Tests
                 // Plaintext 'G' requests up to per-IP cap must return 400 promptly without saturating TLS bootstrap slots.
                 for (int round = 0; round < 2; round++)
                 {
+                    if (round > 0)
+                        await Task.Delay(150);
                     var plainTasks = Enumerable.Range(0, TunnelProtocol.MaxPendingAuthConnectionsPerIp)
                         .Select(_ => HttpGetAsync(f.Port, "/" + f.Service.Pin))
                         .ToArray();

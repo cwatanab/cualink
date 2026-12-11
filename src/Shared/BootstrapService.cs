@@ -371,13 +371,12 @@ namespace CuaLink.Shared
         }
 
         /// <summary>
-        /// Immediately rejects a plaintext HTTP ('G') request on TunnelPort without acquiring a bootstrap slot
-        /// or waiting for headers or draining, keeping the connection bounded by ReverseTunnelServer's pending-auth cap.
+        /// Immediately rejects a plaintext HTTP ('G') or post-disable/lockout request on TunnelPort without acquiring
+        /// a bootstrap slot or reading headers, keeping the connection bounded by ReverseTunnelServer's pending-auth cap.
         /// </summary>
-        internal async Task WriteImmediatePlaintextRejectAsync(TcpClient client, Stream stream, CancellationToken ct)
+        internal async Task WriteImmediateRejectAsync(TcpClient client, Stream stream, CancellationToken ct)
         {
             bool completedNormally = false;
-            bool drainSlotHeld = false;
             try
             {
                 var state = State;
@@ -389,13 +388,30 @@ namespace CuaLink.Shared
                     await WriteResponseAsync(client, stream, response, quickCts.Token).ConfigureAwait(false);
                 }
                 completedNormally = true;
-                // Briefly drain unread request bytes under _drainSlots cap so Winsock does not emit TCP RST
-                // before the peer reads the 400/403/410 response.
-                if (_drainSlots.Wait(0))
-                {
-                    drainSlotHeld = true;
-                    await DrainAsync(client, stream, ct, timeoutMs: 100).ConfigureAwait(false);
-                }
+            }
+            catch
+            {
+            }
+            finally
+            {
+                await DrainAndCloseAsync(client, stream, completedNormally, drainMs: 100, onBeforeDrain: null, ct).ConfigureAwait(false);
+            }
+        }
+
+        private async Task DrainAndCloseAsync(TcpClient client, Stream stream, bool completedNormally, int drainMs, Action onBeforeDrain, CancellationToken ct)
+        {
+            bool drainSlotHeld = false;
+            try
+            {
+                if (completedNormally)
+                    drainSlotHeld = _drainSlots.Wait(0);
+
+                // Release any bootstrap concurrency slot before waiting for client FIN drain
+                // so rapid sequential requests are not rejected by a previous connection's drain window.
+                onBeforeDrain?.Invoke();
+
+                if (drainSlotHeld)
+                    await DrainAsync(client, stream, ct, drainMs).ConfigureAwait(false);
             }
             catch
             {
@@ -424,7 +440,7 @@ namespace CuaLink.Shared
         {
             BootstrapResponse response = null;
             bool completedNormally = false;
-            bool drainSlotHeld = false;
+            int drainMs = 100;
             try
             {
                 using (var requestDeadlineCts = TunnelProtocol.CreateLinkedCtsSafe(ct))
@@ -464,17 +480,8 @@ namespace CuaLink.Shared
                     onSent?.Invoke();
                 }
 
-                // Bound all draining connections with _drainSlots before releasing _connectionSlots so unauthenticated
-                // error/plaintext floods can never accumulate unbounded sockets outside concurrency limits.
                 bool isActiveTls200 = isTls && response.Status == 200 && State == BootstrapState.Active;
-                int drainMs = isActiveTls200 ? DrainTimeoutMs : 100;
-                drainSlotHeld = _drainSlots.Wait(0);
-
-                // Release the bootstrap concurrency slot before waiting for client FIN drain
-                // so rapid sequential requests are not rejected by a previous connection's drain window.
-                onBeforeDrain?.Invoke();
-                if (drainSlotHeld)
-                    await DrainAsync(client, stream, ct, drainMs).ConfigureAwait(false);
+                drainMs = isActiveTls200 ? DrainTimeoutMs : 100;
             }
             catch (Exception)
             {
@@ -486,13 +493,7 @@ namespace CuaLink.Shared
             }
             finally
             {
-                if (drainSlotHeld)
-                    _drainSlots.Release();
-                try { stream.Dispose(); } catch { }
-                if (completedNormally)
-                    TunnelProtocol.CloseGracefully(client);
-                else
-                    TunnelProtocol.CloseQuietly(client);
+                await DrainAndCloseAsync(client, stream, completedNormally, drainMs, onBeforeDrain, ct).ConfigureAwait(false);
             }
         }
 

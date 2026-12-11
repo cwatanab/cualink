@@ -5,6 +5,8 @@ using System.IO;
 using System.Net;
 using System.Net.Sockets;
 using System.Reflection;
+using System.Security.AccessControl;
+using System.Security.Principal;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
@@ -43,7 +45,7 @@ namespace CuaLink.Tests
             yield return TestCase.Sync("Security_SafeFileOps_ReparseSafeDelete_AndPortPidCheck", Security_SafeFileOps_ReparseSafeDelete_AndPortPidCheck);
             yield return TestCase.Sync("Security_AdminOnlyAclCheck_RejectsUserWritableTemp", Security_AdminOnlyAclCheck_RejectsUserWritableTemp);
             yield return TestCase.Sync("Security_McpConfigJson_TightensAclOnUnchanged", Security_McpConfigJson_TightensAclOnUnchanged);
-            yield return TestCase.Sync("Security_SafeFileOps_GenericRightsMasks_AndFallbackRoot", Security_SafeFileOps_GenericRightsMasks_AndFallbackRoot);
+            yield return TestCase.Sync("Security_SafeFileOps_GenericInheritOnlyAce_AndDriverHashVerification", Security_SafeFileOps_GenericInheritOnlyAce_AndDriverHashVerification);
         }
 
         private static void Config_Defaults_AreValid()
@@ -649,28 +651,67 @@ namespace CuaLink.Tests
             }
         }
 
-        private static void Security_SafeFileOps_GenericRightsMasks_AndFallbackRoot()
+        private static void Security_SafeFileOps_GenericInheritOnlyAce_AndDriverHashVerification()
         {
-            const uint GenericAll = 0x10000000u;
-            const uint GenericWrite = 0x40000000u;
-            const uint GenericRead = 0x80000000u;
+            var dir = TestUtil.CreateTempDir();
+            try
+            {
+                // 1) Real NTFS InheritOnly GENERIC_WRITE (GW = 0x40000000) ACE for BuiltinUsers must be flagged by HasNonAdminDisallowedRule.
+                var aclDir = Path.Combine(dir, "generic-ace");
+                Directory.CreateDirectory(aclDir);
+                var usersSid = new SecurityIdentifier(WellKnownSidType.BuiltinUsersSid, null);
+                string currentUserSid;
+                using (var identity = WindowsIdentity.GetCurrent())
+                    currentUserSid = identity.User.Value;
+                var sec = new DirectorySecurity();
+                sec.SetSecurityDescriptorSddlForm(
+                    "D:P(A;OICIIO;GW;;;BU)(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;OICI;FA;;;" + currentUserSid + ")",
+                    AccessControlSections.Access);
+                Directory.SetAccessControl(aclDir, sec);
 
-            var t = typeof(SafeFileOps);
-            var flags = BindingFlags.NonPublic | BindingFlags.Static;
-            uint writeMask = unchecked((uint)(int)t.GetField("WriteOrModifyRights", flags).GetValue(null));
-            uint ancestorMask = unchecked((uint)(int)t.GetField("AncestorHijackRights", flags).GetValue(null));
-            uint readMask = unchecked((uint)(int)t.GetField("ReadDataRights", flags).GetValue(null));
+                var rules = Directory.GetAccessControl(aclDir, AccessControlSections.Access)
+                    .GetAccessRules(includeExplicit: true, includeInherited: true, targetType: typeof(SecurityIdentifier));
+                TestUtil.Assert(
+                    SafeFileOps.HasNonAdminDisallowedRule(rules, requireNoWriteForNonAdmin: true, out string offending) &&
+                    string.Equals(offending, usersSid.Value, StringComparison.OrdinalIgnoreCase),
+                    "InheritOnly GENERIC_WRITE ACE for BuiltinUsers must be detected (offending=" + offending + ")");
 
-            TestUtil.Assert((writeMask & GenericAll) != 0 && (writeMask & GenericWrite) != 0,
-                "WriteOrModifyRights must include GENERIC_ALL and GENERIC_WRITE");
-            TestUtil.Assert((ancestorMask & GenericAll) != 0,
-                "AncestorHijackRights must include GENERIC_ALL");
-            TestUtil.Assert((readMask & GenericRead) != 0 && (readMask & GenericAll) != 0,
-                "ReadDataRights must include GENERIC_READ and GENERIC_ALL");
+                // 2) VerifyEphemeralDriverHashes must accept matching hashes and reject tampered or missing binaries.
+                var drvPath = Path.Combine(dir, "cua-driver.exe");
+                var uiaPath = Path.Combine(dir, "cua-driver-uia.exe");
+                File.WriteAllBytes(drvPath, Encoding.ASCII.GetBytes("driver-bin-v1"));
+                File.WriteAllBytes(uiaPath, Encoding.ASCII.GetBytes("uia-bin-v1"));
+                var cfg = new CuaLinkConfig
+                {
+                    ExpectedDriverSha256 = SafeFileOps.ComputeFileSha256Hex(drvPath),
+                    ExpectedDriverUiaSha256 = SafeFileOps.ComputeFileSha256Hex(uiaPath)
+                };
+                SafeFileOps.VerifyEphemeralDriverHashes(dir, drvPath, cfg);
 
-            var fallbackRoot = SafeFileOps.GetAdminFallbackDataRoot();
-            TestUtil.Assert(fallbackRoot.IndexOf(@"System32\config\systemprofile\AppData\Local\CuaLink", StringComparison.OrdinalIgnoreCase) >= 0,
-                "Fallback admin root must reside under systemprofile AppData\\Local\\CuaLink: " + fallbackRoot);
+                File.WriteAllBytes(drvPath, Encoding.ASCII.GetBytes("driver-tampered"));
+                TestUtil.AssertThrows<InvalidOperationException>(
+                    () => SafeFileOps.VerifyEphemeralDriverHashes(dir, drvPath, cfg),
+                    "Tampered cua-driver.exe must fail hash verification");
+
+                File.WriteAllBytes(drvPath, Encoding.ASCII.GetBytes("driver-bin-v1"));
+                File.WriteAllBytes(uiaPath, Encoding.ASCII.GetBytes("uia-tampered"));
+                TestUtil.AssertThrows<InvalidOperationException>(
+                    () => SafeFileOps.VerifyEphemeralDriverHashes(dir, drvPath, cfg),
+                    "Tampered cua-driver-uia.exe must fail hash verification");
+
+                File.Delete(uiaPath);
+                TestUtil.AssertThrows<FileNotFoundException>(
+                    () => SafeFileOps.VerifyEphemeralDriverHashes(dir, drvPath, cfg),
+                    "Missing cua-driver-uia.exe must fail hash verification when expected hash is set");
+
+                var fallbackRoot = SafeFileOps.GetAdminFallbackDataRoot();
+                TestUtil.Assert(fallbackRoot.IndexOf(@"System32\config\systemprofile\AppData\Local\CuaLink", StringComparison.OrdinalIgnoreCase) >= 0,
+                    "Fallback admin root must reside under systemprofile AppData\\Local\\CuaLink: " + fallbackRoot);
+            }
+            finally
+            {
+                CuaLinkUtil.DeleteDirectoryForcefully(dir);
+            }
         }
     }
 }
