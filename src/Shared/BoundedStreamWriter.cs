@@ -24,8 +24,11 @@ namespace CuaLink.Shared
         private readonly Func<int, bool> _tryReserveSessionBytes;
         private readonly Action<int> _releaseSessionBytes;
         private readonly Action _onFullyClosed;
+        private readonly Action _onSocketClosed;
         private readonly Action<byte[], int, int> _onDataReceived;
         private readonly CancellationToken _ct;
+        private int _socketClosedNotified;
+        private Action _onCloseRequested;
 
         private TcpClient _client;
         private NetworkStream _stream;
@@ -46,7 +49,8 @@ namespace CuaLink.Shared
             Func<int, bool> tryReserveSessionBytes = null,
             Action<int> releaseSessionBytes = null,
             Action onFullyClosed = null,
-            Action<byte[], int, int> onDataReceived = null)
+            Action<byte[], int, int> onDataReceived = null,
+            Action onSocketClosed = null)
         {
             _onWriteFailed = onWriteFailed ?? (() => { });
             _ct = ct;
@@ -55,6 +59,7 @@ namespace CuaLink.Shared
             _tryReserveSessionBytes = tryReserveSessionBytes;
             _releaseSessionBytes = releaseSessionBytes;
             _onFullyClosed = onFullyClosed;
+            _onSocketClosed = onSocketClosed;
             _onDataReceived = onDataReceived;
 
             if (attachedClient != null)
@@ -80,6 +85,47 @@ namespace CuaLink.Shared
         }
 
         public Task WaitFinishedAsync() => _finished.Task;
+
+        /// <summary>
+        /// Registers a callback invoked immediately if the writer transitions to closed before a local connect attaches.
+        /// Used to cancel in-flight local connect attempts promptly when a remote Close frame arrives.
+        /// </summary>
+        public void SetCloseRequestedCallback(Action callback)
+        {
+            bool alreadyClosed;
+            lock (_lock)
+            {
+                alreadyClosed = _closed;
+                if (!alreadyClosed)
+                    _onCloseRequested = callback;
+            }
+            if (alreadyClosed && callback != null)
+            {
+                try { callback(); } catch { }
+            }
+        }
+
+        private void NotifySocketClosedOnce()
+        {
+            if (Interlocked.Exchange(ref _socketClosedNotified, 1) == 0)
+            {
+                try { _onSocketClosed?.Invoke(); } catch { }
+            }
+        }
+
+        private void InvokeCloseRequestedCallback()
+        {
+            Action cb;
+            lock (_lock)
+            {
+                cb = _onCloseRequested;
+                _onCloseRequested = null;
+            }
+            if (cb != null)
+            {
+                try { cb(); } catch { }
+            }
+        }
 
         public bool TryAttachClient(TcpClient client)
         {
@@ -350,6 +396,7 @@ namespace CuaLink.Shared
             }
             if (finishedNow)
             {
+                InvokeCloseRequestedCallback();
                 FinishGracefulClose(toCloseNow, hadData, localReadDone);
             }
             return true;
@@ -361,10 +408,15 @@ namespace CuaLink.Shared
             _finished.TrySetResult(true);
             try { _onFullyClosed?.Invoke(); } catch { }
 
-            if (client == null) return;
+            if (client == null)
+            {
+                NotifySocketClosedOnce();
+                return;
+            }
             if (!hadData)
             {
                 TunnelProtocol.CloseGracefully(client);
+                NotifySocketClosedOnce();
                 return;
             }
 
@@ -389,7 +441,11 @@ namespace CuaLink.Shared
                     }
                 }
                 catch { }
-                TunnelProtocol.CloseGracefully(client);
+                finally
+                {
+                    TunnelProtocol.CloseGracefully(client);
+                    NotifySocketClosedOnce();
+                }
             });
         }
 
@@ -427,7 +483,9 @@ namespace CuaLink.Shared
             }
             _clientReady.TrySetResult(null);
             _finished.TrySetResult(true);
+            InvokeCloseRequestedCallback();
             TunnelProtocol.CloseQuietly(toClose);
+            NotifySocketClosedOnce();
             return true;
         }
     }

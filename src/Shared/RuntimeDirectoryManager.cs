@@ -20,32 +20,78 @@ namespace CuaLink.Shared
 
         public static string CreateAndLock(string baseDir, string runId, out FileStream lockStream)
         {
+            return CreateAndLock(baseDir, runId, out lockStream, null);
+        }
+
+        internal static string CreateAndLock(string baseDir, string runId, out FileStream lockStream, Action<string> log)
+        {
             var folderName = DirectoryPrefix + runId;
-            var localCandidate = Path.Combine(baseDir, folderName);
+            bool isAdmin = CuaLinkUtil.IsAdministrator();
+
+            if (isAdmin)
+            {
+                // When elevated, only create runtime folders inside an Administrators/SYSTEM-only directory
+                // so medium-IL processes cannot tamper with runtime state or race elevated cleanup.
+                if (SafeFileOps.ArePathAndAncestorsAdminOnlyWritable(baseDir, out _))
+                {
+                    var localCandidate = Path.Combine(baseDir, folderName);
+                    try
+                    {
+                        return CreateAndLockAt(localCandidate, setHidden: true, adminOnlyAcl: true, out lockStream, log);
+                    }
+                    catch { }
+                }
+
+                var adminRoot = SafeFileOps.EnsureAdminOnlySubdirectory("runtime");
+                var adminCandidate = Path.Combine(adminRoot, folderName);
+                return CreateAndLockAt(adminCandidate, setHidden: false, adminOnlyAcl: true, out lockStream, log);
+            }
+
+            var nonAdminLocal = Path.Combine(baseDir, folderName);
             try
             {
-                return CreateAndLockAt(localCandidate, setHidden: true, restrictAcl: false, out lockStream);
+                return CreateAndLockAt(nonAdminLocal, setHidden: true, adminOnlyAcl: false, out lockStream, log);
             }
             catch
             {
                 var tempCandidate = Path.Combine(Path.GetTempPath(), folderName);
-                return CreateAndLockAt(tempCandidate, setHidden: false, restrictAcl: true, out lockStream);
+                return CreateAndLockAt(tempCandidate, setHidden: false, adminOnlyAcl: false, out lockStream, log);
             }
         }
 
-        private static string CreateAndLockAt(string dirPath, bool setHidden, bool restrictAcl, out FileStream lockStream)
+        private static string CreateAndLockAt(string dirPath, bool setHidden, bool adminOnlyAcl, out FileStream lockStream, Action<string> log)
         {
             bool existedBefore = Directory.Exists(dirPath);
-            Directory.CreateDirectory(dirPath);
+            if (!existedBefore)
+            {
+                try
+                {
+                    var sec = adminOnlyAcl ? SafeFileOps.BuildAdminOnlyDirectorySecurity() : SafeFileOps.BuildOwnerOnlyDirectorySecurity();
+                    Directory.CreateDirectory(dirPath, sec);
+                }
+                catch
+                {
+                    if (adminOnlyAcl) throw;
+                    Directory.CreateDirectory(dirPath);
+                }
+            }
             try
             {
                 var existingAttr = File.GetAttributes(dirPath);
                 if ((existingAttr & FileAttributes.ReparsePoint) != 0)
                     throw new IOException("Runtime directory cannot be a reparse point: " + dirPath);
 
-                if (restrictAcl)
+                if (adminOnlyAcl)
                 {
-                    CuaLinkUtil.RestrictOwnerOnlyAcl(dirPath, isDirectory: true);
+                    if (!CuaLinkUtil.RestrictAdminOnlyAcl(dirPath, isDirectory: true, out string aclErr))
+                        throw new UnauthorizedAccessException("Failed to apply admin-only ACL on runtime directory (" + aclErr + "): " + dirPath);
+                    if (!SafeFileOps.ArePathAndAncestorsAdminOnlyWritable(dirPath, out string verifyReason))
+                        throw new UnauthorizedAccessException("Runtime directory failed admin-only ACL verification (" + verifyReason + "): " + dirPath);
+                }
+                else
+                {
+                    if (!CuaLinkUtil.RestrictOwnerOnlyAcl(dirPath, isDirectory: true, out string aclErr))
+                        log?.Invoke("[WARN] Could not restrict ACL on runtime directory (" + dirPath + "): " + aclErr);
                 }
 
                 if (setHidden)
@@ -109,10 +155,17 @@ namespace CuaLink.Shared
                     continue;
                 }
 
+                bool isAdmin = CuaLinkUtil.IsAdministrator();
                 foreach (var dir in candidates)
                 {
                     if (IsReparsePoint(dir) || !TryProbeUnlocked(dir))
                         continue;
+
+                    if (isAdmin && !SafeFileOps.ArePathAndAncestorsAdminOnlyWritable(dir, out string aclReason))
+                    {
+                        log?.Invoke("[WARN] Skipped elevated cleanup of non-admin-only runtime directory (" + aclReason + "): " + dir);
+                        continue;
+                    }
 
                     if (CuaLinkUtil.TryDeleteDirectoryForcefully(dir, out _, retries: 2, retryDelayMs: 50))
                     {
@@ -339,11 +392,18 @@ namespace CuaLink.Shared
                     continue;
                 }
 
+                bool isAdmin = CuaLinkUtil.IsAdministrator();
                 foreach (var candidate in candidates)
                 {
                     if (!IsDeletableBootDirectory(candidate, out string dir, out _)) continue;
                     if (self != null && string.Equals(dir, self, StringComparison.OrdinalIgnoreCase)) continue;
                     if (!IsStale(dir, nowUtc)) continue;
+
+                    if (isAdmin && !SafeFileOps.ArePathAndAncestorsAdminOnlyWritable(dir, out string aclReason))
+                    {
+                        log?.Invoke("[WARN] Skipped elevated cleanup of non-admin-only bootstrap directory (" + aclReason + "): " + dir);
+                        continue;
+                    }
 
                     if (CuaLinkUtil.TryDeleteDirectoryForcefully(dir, out _, retries: 2, retryDelayMs: 50))
                         removed++;
@@ -419,6 +479,9 @@ namespace CuaLink.Shared
 
         private static bool StartDetachedDeleteHelper(string dir)
         {
+            if (CuaLinkUtil.IsAdministrator() && !SafeFileOps.ArePathAndAncestorsAdminOnlyWritable(dir, out _))
+                return false;
+
             var psi = new ProcessStartInfo
             {
                 FileName = Path.Combine(Environment.SystemDirectory, "cmd.exe"),
@@ -436,14 +499,19 @@ namespace CuaLink.Shared
 
         private static bool RegisterDeleteOnReboot(string dir)
         {
+            // Never register user-writable paths in PendingFileRenameOperations (executed as SYSTEM by smss.exe).
+            if (!SafeFileOps.ArePathAndAncestorsAdminOnlyWritable(dir, out _))
+                return false;
+
             bool ok = true;
             try
             {
-                var files = Directory.GetFiles(dir, "*", SearchOption.AllDirectories);
-                var dirs = Directory.GetDirectories(dir, "*", SearchOption.AllDirectories);
+                var files = new List<string>();
+                var dirs = new List<string>();
+                CollectNonReparseEntries(dir, files, dirs);
                 foreach (var f in files)
                     ok &= MoveFileEx(f, null, MOVEFILE_DELAY_UNTIL_REBOOT);
-                Array.Sort(dirs, (a, b) => b.Length.CompareTo(a.Length));
+                dirs.Sort((a, b) => b.Length.CompareTo(a.Length));
                 foreach (var d in dirs)
                     ok &= MoveFileEx(d, null, MOVEFILE_DELAY_UNTIL_REBOOT);
             }
@@ -453,6 +521,24 @@ namespace CuaLink.Shared
             }
             ok &= MoveFileEx(dir, null, MOVEFILE_DELAY_UNTIL_REBOOT);
             return ok;
+        }
+
+        private static void CollectNonReparseEntries(string rootDir, List<string> files, List<string> dirs)
+        {
+            foreach (var entry in Directory.EnumerateFileSystemEntries(rootDir))
+            {
+                if (IsReparsePointOrUnknown(entry))
+                    continue;
+                if (Directory.Exists(entry))
+                {
+                    dirs.Add(entry);
+                    CollectNonReparseEntries(entry, files, dirs);
+                }
+                else
+                {
+                    files.Add(entry);
+                }
+            }
         }
 
         private const int MOVEFILE_DELAY_UNTIL_REBOOT = 0x4;

@@ -58,6 +58,9 @@ namespace CuaLink.Shared
         private const int MaxArgSummaryFields = 4;
         private const int MaxScalarDisplayChars = 40;
         private const int MaxPendingRequests = 128;
+        internal const int MaxLogsPerFeed = 16;
+        internal const int MaxLogsPerSecond = 64;
+        internal const int MaxMessagesPerFeed = 64;
 
         private struct PendingRequest
         {
@@ -78,6 +81,9 @@ namespace CuaLink.Shared
         private long _txBytes;
         private long _rxBytes;
         private bool _closed;
+        private long _rateWindowStartTicks;
+        private int _rateWindowCount;
+        private int _suppressedLogs;
 
         public long TxBytes
         {
@@ -119,6 +125,7 @@ namespace CuaLink.Shared
                     if (_closed) return;
                     _txBytes += count;
                     _requestParser.Feed(buffer, offset, count, ref pendingLogs);
+                    AppendSuppressedNoticeIfNeeded(ref pendingLogs, force: false);
                 }
                 FlushLogs(pendingLogs);
             }
@@ -139,6 +146,7 @@ namespace CuaLink.Shared
                     if (_closed) return;
                     _rxBytes += count;
                     _responseParser.Feed(buffer, offset, count, ref pendingLogs);
+                    AppendSuppressedNoticeIfNeeded(ref pendingLogs, force: false);
                 }
                 FlushLogs(pendingLogs);
             }
@@ -159,6 +167,7 @@ namespace CuaLink.Shared
                     if (_closed) return;
                     _closed = true;
                     _responseParser.CompleteOnClose(ref pendingLogs);
+                    AppendSuppressedNoticeIfNeeded(ref pendingLogs, force: true);
                     _requestParser.ResetAndScrub();
                     _responseParser.ResetAndScrub();
                     _pendingRequests.Clear();
@@ -178,6 +187,62 @@ namespace CuaLink.Shared
             {
                 // Inspection must never affect tunnel relay.
             }
+        }
+
+        private void AppendRateLimitedLog(ref List<string> logs, string line)
+        {
+            if (logs != null && logs.Count >= MaxLogsPerFeed)
+            {
+                _suppressedLogs++;
+                return;
+            }
+
+            long now = Stopwatch.GetTimestamp();
+            if (_rateWindowStartTicks == 0 || (now - _rateWindowStartTicks) >= Stopwatch.Frequency)
+            {
+                if (_suppressedLogs > 0)
+                {
+                    if (logs == null) logs = new List<string>();
+                    logs.Add(BuildSuppressedLine(_suppressedLogs));
+                    _suppressedLogs = 0;
+                }
+                _rateWindowStartTicks = now;
+                _rateWindowCount = 0;
+            }
+
+            if (_rateWindowCount >= MaxLogsPerSecond)
+            {
+                _suppressedLogs++;
+                return;
+            }
+
+            _rateWindowCount++;
+            if (logs == null) logs = new List<string>();
+            logs.Add(line);
+        }
+
+        private void AppendSuppressedNoticeIfNeeded(ref List<string> logs, bool force)
+        {
+            if (_suppressedLogs <= 0) return;
+            if (!force && logs != null && logs.Count > 0)
+            {
+                // Emit summary once per throttled feed burst so operators see suppression immediately.
+                logs.Add(BuildSuppressedLine(_suppressedLogs));
+                _suppressedLogs = 0;
+                return;
+            }
+            if (force)
+            {
+                if (logs == null) logs = new List<string>();
+                logs.Add(BuildSuppressedLine(_suppressedLogs));
+                _suppressedLogs = 0;
+            }
+        }
+
+        private string BuildSuppressedLine(int count)
+        {
+            return "[stream#" + _streamId.ToString(CultureInfo.InvariantCulture) +
+                   "] suppressed " + count.ToString(CultureInfo.InvariantCulture) + " debug log line" + (count == 1 ? "" : "s");
         }
 
         private void FlushLogs(List<string> logs)
@@ -235,8 +300,7 @@ namespace CuaLink.Shared
             if (idleMs >= 0)
                 sb.Append(" idle=").Append(idleMs.ToString(CultureInfo.InvariantCulture)).Append("ms");
 
-            if (logs == null) logs = new List<string>();
-            logs.Add(sb.ToString());
+            AppendRateLimitedLog(ref logs, sb.ToString());
         }
 
         private static string SanitizePath(string path)
@@ -301,8 +365,7 @@ namespace CuaLink.Shared
 
             sb.Append(" rx=").Append(msg.TotalBodyBytes.ToString(CultureInfo.InvariantCulture)).Append('B');
 
-            if (logs == null) logs = new List<string>();
-            logs.Add(sb.ToString());
+            AppendRateLimitedLog(ref logs, sb.ToString());
         }
 
         internal static string SanitizeInline(string value, int maxLength)

@@ -44,7 +44,8 @@ namespace CuaLink.Shared
         public const int FrameHeaderBytes = 9;
         public const int MaxPayloadBytes = 64 * 1024;
         public const int MaxAuthPayloadBytes = 256;
-        public const int MaxPendingAuthConnections = 8;
+        public const int MaxPendingAuthConnections = 16;
+        public const int MaxPendingAuthConnectionsPerIp = 4;
         public const int ReadChunkBytes = 32 * 1024;
         public const int ReadBufferSize = FrameHeaderBytes + ReadChunkBytes;
         public const int DefaultAuthTimeoutMs = 5000;

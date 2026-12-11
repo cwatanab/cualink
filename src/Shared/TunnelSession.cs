@@ -24,6 +24,7 @@ namespace CuaLink.Shared
         // Do not Dispose _writeLock: concurrent relay tasks may still observe it until socket abort finishes.
         private readonly SemaphoreSlim _writeLock = new SemaphoreSlim(1, 1);
         private readonly ConcurrentDictionary<uint, BoundedStreamWriter> _localStreams = new ConcurrentDictionary<uint, BoundedStreamWriter>();
+        private readonly ConcurrentDictionary<BoundedStreamWriter, StreamSlotLease> _streamLeases = new ConcurrentDictionary<BoundedStreamWriter, StreamSlotLease>();
         private readonly object _streamRegLock = new object();
         private readonly object _probeLock = new object();
         private readonly int _controlWriteTimeoutMs;
@@ -36,9 +37,55 @@ namespace CuaLink.Shared
         private Task<bool> _activeProbeTask;
         private long _totalPendingWriteBytes;
         private long _lastPingSentTicks;
+        private int _activeStreamSlots;
         private int _pongPending;
         private int _ready;
         private int _aborted;
+
+        private sealed class StreamSlotLease
+        {
+            private readonly TunnelSession _owner;
+            private BoundedStreamWriter _writer;
+            private int _socketReleased;
+            private int _relayReleased;
+            private int _remaining;
+
+            public StreamSlotLease(TunnelSession owner, bool trackRelayLifetime)
+            {
+                _owner = owner;
+                _remaining = trackRelayLifetime ? 2 : 1;
+                if (!trackRelayLifetime)
+                    _relayReleased = 1;
+            }
+
+            public void BindWriter(BoundedStreamWriter writer)
+            {
+                _writer = writer;
+            }
+
+            public void ReleaseSocket()
+            {
+                if (Interlocked.Exchange(ref _socketReleased, 1) == 0)
+                    Decrement();
+            }
+
+            public void ReleaseRelay()
+            {
+                if (Interlocked.Exchange(ref _relayReleased, 1) == 0)
+                    Decrement();
+            }
+
+            private void Decrement()
+            {
+                if (Interlocked.Decrement(ref _remaining) == 0)
+                {
+                    var w = _writer;
+                    if (w != null)
+                        _owner._streamLeases.TryRemove(w, out _);
+                    Interlocked.Decrement(ref _owner._activeStreamSlots);
+                }
+            }
+        }
 
         public void MarkPingSent() => Interlocked.Exchange(ref _lastPingSentTicks, Stopwatch.GetTimestamp());
 
@@ -314,7 +361,8 @@ namespace CuaLink.Shared
             TcpClient attachedClient,
             out BoundedStreamWriter writer,
             bool replaceExisting = false,
-            Action<byte[], int, int> onTunnelData = null)
+            Action<byte[], int, int> onTunnelData = null,
+            bool trackRelayLifetime = false)
         {
             writer = null;
             if (streamId == 0 || Token.IsCancellationRequested || Volatile.Read(ref _aborted) != 0)
@@ -327,17 +375,23 @@ namespace CuaLink.Shared
                 if (Token.IsCancellationRequested || Volatile.Read(ref _aborted) != 0)
                     return false;
 
-                if (replaceExisting)
-                {
-                    _localStreams.TryRemove(streamId, out displaced);
-                }
-                else if (_localStreams.ContainsKey(streamId))
+                if (!replaceExisting && _localStreams.ContainsKey(streamId))
                 {
                     return false;
                 }
 
-                if (_localStreams.Count >= _maxConcurrentStreams)
+                // Count both active streams and streams still draining/closing sockets or finishing relay/connect tasks.
+                // Check capacity before removing any displaced stream so a rejected Open never orphans an active stream.
+                if (_localStreams.Count >= _maxConcurrentStreams || Volatile.Read(ref _activeStreamSlots) >= _maxConcurrentStreams)
                     return false;
+
+                if (replaceExisting)
+                {
+                    _localStreams.TryRemove(streamId, out displaced);
+                }
+
+                var lease = new StreamSlotLease(this, trackRelayLifetime);
+                Interlocked.Increment(ref _activeStreamSlots);
 
                 created = new BoundedStreamWriter(
                     attachedClient,
@@ -348,8 +402,11 @@ namespace CuaLink.Shared
                     TryReserveSessionWriteBytes,
                     ReleaseSessionWriteBytes,
                     () => TryRemoveMatchingStream(streamId, created),
-                    onTunnelData);
+                    onTunnelData,
+                    onSocketClosed: lease.ReleaseSocket);
 
+                lease.BindWriter(created);
+                _streamLeases[created] = lease;
                 _localStreams[streamId] = created;
             }
 
@@ -401,25 +458,33 @@ namespace CuaLink.Shared
             bool preserveExplicitReason = false,
             Action cleanupBeforeRemoteClose = null)
         {
-            bool closedByUs = CloseLocalStream(streamId, writer);
-            if (inspector != null)
+            try
             {
-                if (!closedByUs && !preserveExplicitReason)
-                    closeReason = Token.IsCancellationRequested ? "session_aborted" : "remote_close";
-                else if (closeReason == null)
-                    closeReason = "local_eof";
-                inspector.OnClosed(closeReason, sw != null ? sw.ElapsedMilliseconds : 0);
-            }
-            cleanupBeforeRemoteClose?.Invoke();
-            // If closedByUs is false, GracefulCloseLocalStream or HandleWriterFailure already took ownership;
-            // do not call writer.Close() here or Winsock may emit TCP RST before queued bytes flush.
-            if (closedByUs && !Token.IsCancellationRequested)
-            {
-                try
+                bool closedByUs = CloseLocalStream(streamId, writer);
+                if (inspector != null)
                 {
-                    await WriteFrameAsync(TunnelFrameType.Close, streamId, null, 0, 0).ConfigureAwait(false);
+                    if (!closedByUs && !preserveExplicitReason)
+                        closeReason = Token.IsCancellationRequested ? "session_aborted" : "remote_close";
+                    else if (closeReason == null)
+                        closeReason = "local_eof";
+                    inspector.OnClosed(closeReason, sw != null ? sw.ElapsedMilliseconds : 0);
                 }
-                catch { }
+                cleanupBeforeRemoteClose?.Invoke();
+                // If closedByUs is false, GracefulCloseLocalStream or HandleWriterFailure already took ownership;
+                // do not call writer.Close() here or Winsock may emit TCP RST before queued bytes flush.
+                if (closedByUs && !Token.IsCancellationRequested)
+                {
+                    try
+                    {
+                        await WriteFrameAsync(TunnelFrameType.Close, streamId, null, 0, 0).ConfigureAwait(false);
+                    }
+                    catch { }
+                }
+            }
+            finally
+            {
+                if (writer != null && _streamLeases.TryGetValue(writer, out StreamSlotLease lease))
+                    lease.ReleaseRelay();
             }
         }
 

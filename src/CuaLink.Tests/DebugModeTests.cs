@@ -32,6 +32,7 @@ namespace CuaLink.Tests
             yield return TestCase.Sync("McpInspector_MalformedJsonDoesNotHang_AndLargeBodyLogsTruncated", McpInspector_MalformedJsonDoesNotHang_AndLargeBodyLogsTruncated);
             yield return TestCase.Sync("McpInspector_FiltersC1ControlsAndArgKeyInjection", McpInspector_FiltersC1ControlsAndArgKeyInjection);
             yield return TestCase.Sync("McpInspector_InvalidHeadersChunkCrLfAndSanitizeEdgeCases", McpInspector_InvalidHeadersChunkCrLfAndSanitizeEdgeCases);
+            yield return TestCase.Sync("Security_McpInspector_RateLimitsPipelinedFlood", Security_McpInspector_RateLimitsPipelinedFlood);
         }
 
         private static void FeedInChunks(Action<byte[], int, int> feed, byte[] data, int chunkSize)
@@ -717,6 +718,22 @@ namespace CuaLink.Tests
             var badChunkResp = Encoding.ASCII.GetBytes("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}XX0\r\n\r\n");
             badChunkInspector.OnResponseBytes(badChunkResp, 0, badChunkResp.Length);
             TestUtil.Assert(badChunkLogs.Count == 0, "Invalid chunk CRLF must abandon without emitting false MCP log");
+        }
+
+        private static void Security_McpInspector_RateLimitsPipelinedFlood()
+        {
+            var logs = new List<string>();
+            var inspector = new McpStreamInspector(99, msg => logs.Add(msg));
+            var sb = new StringBuilder();
+            for (int i = 0; i < 200; i++)
+                sb.Append("GET / HTTP/1.1\r\n\r\n");
+            var flood = Encoding.ASCII.GetBytes(sb.ToString());
+            inspector.OnRequestBytes(flood, 0, flood.Length);
+
+            TestUtil.Assert(logs.Count <= McpStreamInspector.MaxLogsPerFeed + 1,
+                "Pipelined HTTP flood must be capped to <= " + (McpStreamInspector.MaxLogsPerFeed + 1) + " lines, got " + logs.Count);
+            TestUtil.Assert(logs.Any(l => l.Contains("suppressed")),
+                "Rate-limited inspector must emit a suppression summary line");
         }
     }
 }

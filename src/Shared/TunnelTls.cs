@@ -19,6 +19,8 @@ namespace CuaLink.Shared
     {
         public const int FingerprintHexLength = 64;
         private const string DefaultPfxPassword = "";
+        private static readonly byte[] DpapiMagicHeader = Encoding.ASCII.GetBytes("CLDPAPI1");
+        private static readonly byte[] DpapiEntropy = Encoding.ASCII.GetBytes("CuaLink.HostTlsPfx.v1");
 
         public static string NormalizeFingerprint(string fingerprint)
         {
@@ -63,13 +65,44 @@ namespace CuaLink.Shared
 
         public static X509Certificate2 LoadOrCreateHostCertificate(string pfxPath, bool regenerate, out bool created, out string fingerprint)
         {
+            return LoadOrCreateHostCertificate(pfxPath, regenerate, out created, out fingerprint, null);
+        }
+
+        internal static X509Certificate2 LoadOrCreateHostCertificate(string pfxPath, bool regenerate, out bool created, out string fingerprint, Action<string> log)
+        {
             if (string.IsNullOrWhiteSpace(pfxPath))
                 throw new ArgumentException("PFX path must not be empty.", nameof(pfxPath));
 
+            Action<string> warn = msg => log?.Invoke("[WARN] " + msg);
             created = false;
             if (!regenerate && File.Exists(pfxPath))
             {
-                var loaded = LoadPfxCertificate(pfxPath);
+                var loaded = LoadPfxCertificate(pfxPath, out bool wasDpapiProtected);
+                if (!wasDpapiProtected)
+                {
+                    // Transparently migrate legacy plaintext empty-password PFX files to DPAPI-protected storage.
+                    try
+                    {
+                        byte[] legacyRaw = File.ReadAllBytes(pfxPath);
+                        try
+                        {
+                            WriteProtectedPfxAtomic(pfxPath, legacyRaw, warn);
+                            log?.Invoke("Migrated host TLS certificate to DPAPI-protected storage: " + pfxPath);
+                        }
+                        finally
+                        {
+                            Array.Clear(legacyRaw, 0, legacyRaw.Length);
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        warn("Could not migrate legacy host TLS certificate to DPAPI-protected storage: " + ex.Message);
+                    }
+                }
+
+                if (!CuaLinkUtil.RestrictOwnerOnlyAcl(pfxPath, isDirectory: false, out string aclErr))
+                    warn("Could not restrict ACL on host TLS certificate (" + pfxPath + "): " + aclErr);
+
                 fingerprint = ComputeSha256Fingerprint(loaded);
                 return loaded;
             }
@@ -77,17 +110,45 @@ namespace CuaLink.Shared
             byte[] pfxBytes = CreateSelfSignedPfxBytes("CN=CuaLinkHost");
             try
             {
-                CuaLinkUtil.WriteAllBytesAtomic(pfxPath, pfxBytes, p => CuaLinkUtil.RestrictOwnerOnlyAcl(p, isDirectory: false));
+                WriteProtectedPfxAtomic(pfxPath, pfxBytes, warn);
             }
             finally
             {
                 Array.Clear(pfxBytes, 0, pfxBytes.Length);
             }
-            CuaLinkUtil.RestrictOwnerOnlyAcl(pfxPath, isDirectory: false);
             created = true;
             var cert = LoadPfxCertificate(pfxPath);
             fingerprint = ComputeSha256Fingerprint(cert);
             return cert;
+        }
+
+        private static void WriteProtectedPfxAtomic(string pfxPath, byte[] rawPfxBytes, Action<string> warn)
+        {
+            byte[] protectedBody = ProtectedData.Protect(rawPfxBytes, DpapiEntropy, DataProtectionScope.CurrentUser);
+            byte[] envelope = new byte[DpapiMagicHeader.Length + protectedBody.Length];
+            try
+            {
+                Buffer.BlockCopy(DpapiMagicHeader, 0, envelope, 0, DpapiMagicHeader.Length);
+                Buffer.BlockCopy(protectedBody, 0, envelope, DpapiMagicHeader.Length, protectedBody.Length);
+                CuaLinkUtil.WriteAllBytesAtomic(pfxPath, envelope, restrictOwnerOnly: true, onAclWarning: warn);
+            }
+            finally
+            {
+                Array.Clear(protectedBody, 0, protectedBody.Length);
+                Array.Clear(envelope, 0, envelope.Length);
+            }
+        }
+
+        private static bool HasDpapiHeader(byte[] bytes)
+        {
+            if (bytes == null || bytes.Length <= DpapiMagicHeader.Length)
+                return false;
+            for (int i = 0; i < DpapiMagicHeader.Length; i++)
+            {
+                if (bytes[i] != DpapiMagicHeader[i])
+                    return false;
+            }
+            return true;
         }
 
         /// <summary>
@@ -114,10 +175,16 @@ namespace CuaLink.Shared
 
         public static X509Certificate2 LoadPfxCertificate(string pfxPath)
         {
+            return LoadPfxCertificate(pfxPath, out _);
+        }
+
+        internal static X509Certificate2 LoadPfxCertificate(string pfxPath, out bool wasDpapiProtected)
+        {
             if (string.IsNullOrWhiteSpace(pfxPath))
                 throw new ArgumentException("PFX path must not be empty.", nameof(pfxPath));
 
-            byte[] pfxBytes;
+            wasDpapiProtected = false;
+            byte[] fileBytes;
             using (var fs = new FileStream(pfxPath, FileMode.Open, FileAccess.Read, FileShare.Read))
             {
                 if (fs.Length > CuaLinkConfig.MaxConfigFileBytes)
@@ -126,19 +193,39 @@ namespace CuaLink.Shared
                     throw new CryptographicException("Host certificate PFX is empty: " + pfxPath);
 
                 int len = (int)fs.Length;
-                pfxBytes = new byte[len];
+                fileBytes = new byte[len];
                 int offset = 0;
                 while (offset < len)
                 {
-                    int read = fs.Read(pfxBytes, offset, len - offset);
+                    int read = fs.Read(fileBytes, offset, len - offset);
                     if (read == 0)
                         throw new CryptographicException("Host certificate PFX was truncated while reading: " + pfxPath);
                     offset += read;
                 }
             }
 
+            byte[] pfxBytes = null;
             try
             {
+                if (HasDpapiHeader(fileBytes))
+                {
+                    wasDpapiProtected = true;
+                    var encrypted = new byte[fileBytes.Length - DpapiMagicHeader.Length];
+                    Buffer.BlockCopy(fileBytes, DpapiMagicHeader.Length, encrypted, 0, encrypted.Length);
+                    try
+                    {
+                        pfxBytes = ProtectedData.Unprotect(encrypted, DpapiEntropy, DataProtectionScope.CurrentUser);
+                    }
+                    finally
+                    {
+                        Array.Clear(encrypted, 0, encrypted.Length);
+                    }
+                }
+                else
+                {
+                    pfxBytes = fileBytes;
+                }
+
                 var cert = new X509Certificate2(
                     pfxBytes,
                     DefaultPfxPassword,
@@ -152,7 +239,9 @@ namespace CuaLink.Shared
             }
             finally
             {
-                Array.Clear(pfxBytes, 0, pfxBytes.Length);
+                Array.Clear(fileBytes, 0, fileBytes.Length);
+                if (pfxBytes != null && !ReferenceEquals(pfxBytes, fileBytes))
+                    Array.Clear(pfxBytes, 0, pfxBytes.Length);
             }
         }
 

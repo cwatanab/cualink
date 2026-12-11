@@ -52,7 +52,10 @@ namespace CuaLink.Shared
             {
                 string parent = null;
                 try { parent = Path.GetDirectoryName(norm); } catch { }
-                int removed = BootDirectoryManager.CleanupStaleDirectories(new[] { parent, Path.GetTempPath() }, norm, scope._log);
+                var roots = CuaLinkUtil.IsAdministrator()
+                    ? new[] { parent, SafeFileOps.GetAdminBootRoot(), SafeFileOps.GetAdminFallbackBootRoot() }
+                    : new[] { parent, Path.GetTempPath() };
+                int removed = BootDirectoryManager.CleanupStaleDirectories(roots, norm, scope._log);
                 if (removed > 0)
                     scope._log("Cleaned " + removed.ToString(CultureInfo.InvariantCulture) + " stale bootstrap director" + (removed == 1 ? "y" : "ies"));
             }

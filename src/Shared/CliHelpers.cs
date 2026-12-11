@@ -1,12 +1,20 @@
 using System;
+using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
+using System.Threading;
 
 namespace CuaLink.Shared
 {
     public static class CliLogger
     {
+        private const int MaxQueuedDebugLines = 512;
         private static readonly object LockObj = new object();
+        private static readonly object DebugQueueLock = new object();
+        private static readonly Queue<string> DebugQueue = new Queue<string>();
+        private static readonly AutoResetEvent DebugQueueSignal = new AutoResetEvent(false);
+        private static bool _debugWorkerStarted;
+        private static int _droppedDebugLines;
         private static volatile bool _useMillisecondTimestamps;
 
         public static bool UseMillisecondTimestamps
@@ -33,9 +41,62 @@ namespace CuaLink.Shared
 
         public static void Debug(string message)
         {
-            lock (LockObj)
+            var formatted = FormatLine(message, true, true);
+            lock (DebugQueueLock)
             {
-                Console.WriteLine(FormatLine(message, true, true));
+                if (!_debugWorkerStarted)
+                {
+                    _debugWorkerStarted = true;
+                    var worker = new Thread(DebugWriterLoop)
+                    {
+                        IsBackground = true,
+                        Name = "CuaLink-DebugLog"
+                    };
+                    worker.Start();
+                }
+
+                if (DebugQueue.Count >= MaxQueuedDebugLines)
+                {
+                    _droppedDebugLines++;
+                    return;
+                }
+                DebugQueue.Enqueue(formatted);
+            }
+            DebugQueueSignal.Set();
+        }
+
+        private static void DebugWriterLoop()
+        {
+            var batch = new List<string>(64);
+            while (true)
+            {
+                DebugQueueSignal.WaitOne();
+                while (true)
+                {
+                    batch.Clear();
+                    int dropped = 0;
+                    lock (DebugQueueLock)
+                    {
+                        while (DebugQueue.Count > 0 && batch.Count < 64)
+                            batch.Add(DebugQueue.Dequeue());
+                        if (_droppedDebugLines > 0)
+                        {
+                            dropped = _droppedDebugLines;
+                            _droppedDebugLines = 0;
+                        }
+                    }
+
+                    if (batch.Count == 0 && dropped == 0)
+                        break;
+
+                    lock (LockObj)
+                    {
+                        for (int i = 0; i < batch.Count; i++)
+                            Console.WriteLine(batch[i]);
+                        if (dropped > 0)
+                            Console.WriteLine(FormatLine("suppressed " + dropped.ToString(CultureInfo.InvariantCulture) + " debug log line" + (dropped == 1 ? "" : "s") + " (queue full)", true, true));
+                    }
+                }
             }
         }
 

@@ -54,6 +54,8 @@ namespace CuaLink.Tests
             yield return TestCase.Async("Tunnel_DifferentIpClient_ReceivesBusyAndKeepsExistingHealthy", Tunnel_DifferentIpClient_ReceivesBusyAndKeepsExistingHealthy);
             yield return TestCase.Async("Tunnel_HalfOpenDeadSession_ReplacedPromptlyOnReconnect", Tunnel_HalfOpenDeadSession_ReplacedPromptlyOnReconnect);
             yield return TestCase.Async("Tunnel_OversizedTokenRejected_AndAbortBarrierPreventsOrphanStreams", Tunnel_OversizedTokenRejected_AndAbortBarrierPreventsOrphanStreams);
+            yield return TestCase.Async("Security_Tunnel_PendingAuthPerIpCap_AndHttp503RejectCap", Security_Tunnel_PendingAuthPerIpCap_AndHttp503RejectCap);
+            yield return TestCase.Sync("Security_Tunnel_ReplaceExistingAtMaxSlots_DoesNotOrphanStream", Security_Tunnel_ReplaceExistingAtMaxSlots_DoesNotOrphanStream);
         }
 
         private static async Task Tunnel_EndToEnd_SingleStreamEcho()
@@ -1486,6 +1488,94 @@ namespace CuaLink.Tests
                     startGate.Set();
                     await Task.WhenAll(regTask, abortTask).ConfigureAwait(false);
                     TestUtil.Assert(session.ActiveStreamCount == 0, "Iter " + iter + ": Abort barrier must leave 0 active streams, got " + session.ActiveStreamCount);
+                }
+            }
+        }
+
+        private static async Task Security_Tunnel_PendingAuthPerIpCap_AndHttp503RejectCap()
+        {
+            var token = CuaLinkUtil.GenerateToken();
+            using (var server = new ReverseTunnelServer(0, 0, token, TestUtil.TestCert, null, null, authTimeoutMs: 4000))
+            {
+                server.Start();
+
+                // Hold MaxPendingAuthConnectionsPerIp idle sockets from 127.0.0.1; the next one must be rejected immediately.
+                var holders = new List<TcpClient>();
+                try
+                {
+                    for (int i = 0; i < TunnelProtocol.MaxPendingAuthConnectionsPerIp; i++)
+                    {
+                        var c = new TcpClient();
+                        await c.ConnectAsync(IPAddress.Loopback, server.BoundControlPort);
+                        holders.Add(c);
+                    }
+                    await Task.Delay(150);
+
+                    using (var extra = new TcpClient())
+                    {
+                        await extra.ConnectAsync(IPAddress.Loopback, server.BoundControlPort);
+                        await TestUtil.AssertSocketClosesPromptlyAsync(extra.GetStream(), 1500, "Pending-auth connection exceeding per-IP cap must close promptly");
+                    }
+                }
+                finally
+                {
+                    foreach (var h in holders) { try { h.Close(); } catch { } }
+                }
+
+                // Burst 20 forward connections with no client connected; excess 503 handlers must close promptly without hang.
+                var forwardTasks = Enumerable.Range(0, 20).Select(async _ =>
+                {
+                    using (var c = new TcpClient())
+                    {
+                        await c.ConnectAsync(IPAddress.Loopback, server.BoundForwardPort);
+                        var buf = new byte[256];
+                        try
+                        {
+                            var readTask = c.GetStream().ReadAsync(buf, 0, buf.Length);
+                            var done = await Task.WhenAny(readTask, Task.Delay(1500));
+                            TestUtil.Assert(done == readTask, "503 or excess rejected forward socket must respond/close promptly");
+                        }
+                        catch (IOException)
+                        {
+                            // Prompt close/reset for excess connections past _http503RejectSlots cap.
+                        }
+                    }
+                }).ToArray();
+                await Task.WhenAll(forwardTasks);
+            }
+        }
+
+        private static void Security_Tunnel_ReplaceExistingAtMaxSlots_DoesNotOrphanStream()
+        {
+            using (var cts = new CancellationTokenSource())
+            using (var ms = new MemoryStream())
+            using (var tcp = new TcpClient())
+            {
+                var session = new TunnelSession(tcp, ms, cts, maxConcurrentStreams: 2);
+                try
+                {
+                    TestUtil.Assert(session.TryRegisterStream(1, null, out var w1, replaceExisting: true, trackRelayLifetime: true), "Register stream 1");
+                    TestUtil.Assert(session.TryRegisterStream(2, null, out var w2, replaceExisting: true, trackRelayLifetime: true), "Register stream 2");
+                    TestUtil.Assert(session.ActiveStreamCount == 2, "ActiveStreamCount should be 2");
+
+                    // At maxConcurrentStreams, duplicate Open with replaceExisting:true must fail WITHOUT removing or orphaning stream 1.
+                    TestUtil.Assert(!session.TryRegisterStream(1, null, out var wDup, replaceExisting: true, trackRelayLifetime: true),
+                        "Duplicate replaceExisting at max slots must be rejected");
+                    TestUtil.Assert(wDup == null, "Rejected writer must be null");
+                    TestUtil.Assert(!w1.IsClosed, "Existing stream 1 must remain open when rejected");
+                    TestUtil.Assert(session.ActiveStreamCount == 2, "ActiveStreamCount must remain 2");
+
+                    // Stream 1 must still be tracked in _localStreams so CloseLocalStream can close it cleanly.
+                    TestUtil.Assert(session.CloseLocalStream(1), "Stream 1 must still be closable via CloseLocalStream");
+                    TestUtil.Assert(w1.IsClosed, "Stream 1 must be closed after CloseLocalStream");
+                    session.FinalizeLocalStreamAsync(1, w1, null, null, null).GetAwaiter().GetResult();
+                    TestUtil.Assert(session.CloseLocalStream(2), "Stream 2 must be closable");
+                    session.FinalizeLocalStreamAsync(2, w2, null, null, null).GetAwaiter().GetResult();
+                    TestUtil.Assert(session.ActiveStreamCount == 0, "All streams should be released");
+                }
+                finally
+                {
+                    session.Abort();
                 }
             }
         }

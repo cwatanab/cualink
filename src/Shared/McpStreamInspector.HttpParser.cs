@@ -82,9 +82,11 @@ namespace CuaLink.Shared
 
                 int i = offset;
                 int end = offset + count;
+                int messagesInFeed = 0;
 
                 while (i < end && _state != ParseState.SkipNonHttp)
                 {
+                    var prevState = _state;
                     switch (_state)
                     {
                         case ParseState.ReadHeaders:
@@ -114,6 +116,16 @@ namespace CuaLink.Shared
                         case ParseState.ReadUntilClose:
                             i = ProcessUntilClose(buffer, i, end);
                             break;
+                    }
+
+                    if (_state == ParseState.ReadHeaders && _headerBufLen == 0 && prevState != ParseState.SkipNonHttp && _current == null)
+                    {
+                        messagesInFeed++;
+                        if (messagesInFeed >= MaxMessagesPerFeed)
+                        {
+                            AbandonToNonHttp();
+                            break;
+                        }
                     }
                 }
             }

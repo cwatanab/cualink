@@ -43,6 +43,8 @@ namespace CuaLink.Tests
             yield return TestCase.Async("Bootstrap_Stage1Script_PowerShell_RollsBackOnLaunchFailure", Bootstrap_Stage1Script_PowerShell_RollsBackOnLaunchFailure);
             yield return TestCase.Async("Bootstrap_Stage1Script_PowerShell_RejectsZipTraversalEntry", Bootstrap_Stage1Script_PowerShell_RejectsZipTraversalEntry);
             yield return TestCase.Async("Bootstrap_RapidSequentialRequests_DoNotTriggerSlotRace", Bootstrap_RapidSequentialRequests_DoNotTriggerSlotRace);
+            yield return TestCase.Sync("Security_Bootstrap_Stage1ProductionScript_ElevatesPowerShellAndUsesProgramData", Security_Bootstrap_Stage1ProductionScript_ElevatesPowerShellAndUsesProgramData);
+            yield return TestCase.Async("Security_Bootstrap_ConfigIncludesDriverHashes_AndPlaintextCannotSaturate", Security_Bootstrap_ConfigIncludesDriverHashes_AndPlaintextCannotSaturate);
         }
 
         // ---------- helpers ----------
@@ -382,14 +384,22 @@ namespace CuaLink.Tests
         {
             using (var f = StartFixture(withEcho: true))
             {
-                var holders = new List<TcpClient>();
+                var holders = new List<IDisposable>();
                 try
                 {
-                    for (int i = 0; i < BootstrapService.MaxBootstrapConnections; i++)
+                    // Plaintext 'G' must be rejected immediately with 400 without consuming bootstrap slots.
+                    var plain = await HttpGetAsync(f.Port, "/" + f.Service.Pin);
+                    TestUtil.Assert(plain.Status == 400, "Plaintext bootstrap request must immediately return 400, got " + plain.Status);
+
+                    // Saturate per-IP TLS bootstrap slots from 127.0.0.1.
+                    for (int i = 0; i < BootstrapService.MaxBootstrapConnectionsPerIp; i++)
                     {
                         var c = new TcpClient();
                         await c.ConnectAsync(IPAddress.Loopback, f.Port);
-                        await c.GetStream().WriteAsync(new[] { (byte)'G' }, 0, 1);
+                        var ssl = await TunnelTls.AuthenticateClientAsync(c, "127.0.0.1", TestUtil.TestCertSha256, 3000, CancellationToken.None);
+                        await ssl.WriteAsync(new[] { (byte)'G' }, 0, 1);
+                        await ssl.FlushAsync();
+                        holders.Add(ssl);
                         holders.Add(c);
                     }
                     await Task.Delay(300);
@@ -397,11 +407,25 @@ namespace CuaLink.Tests
                     using (var extra = new TcpClient())
                     {
                         await extra.ConnectAsync(IPAddress.Loopback, f.Port);
-                        var s = extra.GetStream();
-                        var req = Encoding.ASCII.GetBytes("GET /" + f.Service.Pin + " HTTP/1.1\r\n\r\n");
-                        await s.WriteAsync(req, 0, req.Length);
-                        try { await TestUtil.AssertSocketClosesPromptlyAsync(s, 3000, "Bootstrap request beyond the pool limit should be closed"); }
-                        catch (IOException) { /* already reset: closed promptly */ }
+                        using (var extraSsl = await TunnelTls.AuthenticateClientAsync(extra, "127.0.0.1", TestUtil.TestCertSha256, 3000, CancellationToken.None))
+                        {
+                            var req = Encoding.ASCII.GetBytes("GET /" + f.Service.Pin + " HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+                            await extraSsl.WriteAsync(req, 0, req.Length);
+                            await extraSsl.FlushAsync();
+                            var buf = new byte[64];
+                            bool closedPromptly = false;
+                            try
+                            {
+                                var readTask = extraSsl.ReadAsync(buf, 0, buf.Length);
+                                var done = await Task.WhenAny(readTask, Task.Delay(3000));
+                                closedPromptly = done == readTask && (await readTask) == 0;
+                            }
+                            catch (IOException)
+                            {
+                                closedPromptly = true;
+                            }
+                            TestUtil.Assert(closedPromptly, "Bootstrap request beyond the per-IP pool limit should be closed promptly");
+                        }
                     }
 
                     using (var client = new ReverseTunnelClient("127.0.0.1", f.Port, f.Echo.Port, f.Config.TunnelToken, TestUtil.TestCertSha256, null, null))
@@ -412,7 +436,7 @@ namespace CuaLink.Tests
                 }
                 finally
                 {
-                    foreach (var h in holders) h.Close();
+                    foreach (var h in holders) { try { h.Dispose(); } catch { } }
                 }
             }
         }
@@ -1015,6 +1039,45 @@ namespace CuaLink.Tests
                 }
                 var stage1 = await HttpsGetAsync(f.Port, "/" + f.Service.Pin);
                 TestUtil.Assert(stage1.Status == 200, "Stage 1 should succeed after rapid sequential requests");
+            }
+        }
+
+        private static void Security_Bootstrap_Stage1ProductionScript_ElevatesPowerShellAndUsesProgramData()
+        {
+            using (var f = StartFixture())
+            {
+                var script = f.Service.BuildStage1Script("127.0.0.1");
+                TestUtil.Assert(script.Contains("WindowsBuiltInRole]::Administrator"), "Production Stage 1 must check admin elevation first");
+                TestUtil.Assert(script.Contains(@"System32\WindowsPowerShell\v1.0\powershell.exe"), "Production Stage 1 must elevate System32 PowerShell");
+                TestUtil.Assert(script.Contains("-EncodedCommand"), "Production Stage 1 must pass encoded one-liner to elevated PowerShell");
+                TestUtil.Assert(script.Contains("CommonApplicationData"), "Production Stage 1 must stage under ProgramData");
+                TestUtil.Assert(script.Contains(@"System32\config\systemprofile\AppData\Local\CuaLink"), "Production Stage 1 must include systemprofile fallback against ProgramData squatting");
+                TestUtil.Assert(script.Contains("S-1-5-32-544") && script.Contains("S-1-5-18"), "Production Stage 1 must set Administrators/SYSTEM-only ACL");
+                TestUtil.Assert(!script.Contains("GetTempPath()"), "Production Stage 1 must not stage executables in user-writable %TEMP%");
+                TestUtil.Assert(!script.Contains("-FilePath $exe -Verb RunAs"), "Production Stage 1 must not UAC-elevate an exe from a temp dir");
+            }
+        }
+
+        private static async Task Security_Bootstrap_ConfigIncludesDriverHashes_AndPlaintextCannotSaturate()
+        {
+            using (var f = StartFixture())
+            {
+                // Plaintext 'G' requests up to per-IP cap must return 400 promptly without saturating TLS bootstrap slots.
+                for (int round = 0; round < 2; round++)
+                {
+                    var plainTasks = Enumerable.Range(0, TunnelProtocol.MaxPendingAuthConnectionsPerIp)
+                        .Select(_ => HttpGetAsync(f.Port, "/" + f.Service.Pin))
+                        .ToArray();
+                    var plainResults = await Task.WhenAll(plainTasks);
+                    foreach (var r in plainResults)
+                        TestUtil.Assert(r.Status == 400, "Plaintext 'G' must return 400, got " + r.Status);
+                }
+
+                var cfg = await BootstrapService.FetchConfigAsync("127.0.0.1", f.Port, TestUtil.TestCertSha256, f.Service.Pin, 5000, CancellationToken.None);
+                var expectedDriverHash = SafeFileOps.ComputeFileSha256Hex(Path.Combine(f.BundleDir, "cua-driver.exe"));
+                var expectedUiaHash = SafeFileOps.ComputeFileSha256Hex(Path.Combine(f.BundleDir, "cua-driver-uia.exe"));
+                TestUtil.Assert(cfg.ExpectedDriverSha256 == expectedDriverHash, "Stage 3 config must carry cua-driver.exe SHA-256");
+                TestUtil.Assert(cfg.ExpectedDriverUiaSha256 == expectedUiaHash, "Stage 3 config must carry cua-driver-uia.exe SHA-256");
             }
         }
     }

@@ -16,6 +16,11 @@ namespace CuaLink.Shared
 
         public static bool TryUpdateFile(string mcpConfigPath, int mcpForwardPort, string token, out bool updated, out string error)
         {
+            return TryUpdateFile(mcpConfigPath, mcpForwardPort, token, out updated, out error, null);
+        }
+
+        internal static bool TryUpdateFile(string mcpConfigPath, int mcpForwardPort, string token, out bool updated, out string error, Action<string> log)
+        {
             updated = false;
             error = null;
 
@@ -61,13 +66,18 @@ namespace CuaLink.Shared
                 return false;
             }
 
+            Action<string> warn = log != null ? (Action<string>)(msg => log("[WARN] " + msg)) : null;
+
             if (!changed)
+            {
+                if (!CuaLinkUtil.RestrictOwnerOnlyAcl(mcpConfigPath, isDirectory: false, out string aclErr))
+                    warn?.Invoke("Could not restrict ACL on MCP config (" + mcpConfigPath + "): " + aclErr);
                 return true;
+            }
 
             try
             {
-                CuaLinkUtil.WriteAllTextAtomic(mcpConfigPath, merged, p => CuaLinkUtil.RestrictOwnerOnlyAcl(p, isDirectory: false));
-                CuaLinkUtil.RestrictOwnerOnlyAcl(mcpConfigPath, isDirectory: false);
+                CuaLinkUtil.WriteAllTextAtomic(mcpConfigPath, merged, restrictOwnerOnly: true, onAclWarning: warn);
                 updated = true;
                 return true;
             }

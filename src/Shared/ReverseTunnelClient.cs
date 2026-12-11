@@ -304,7 +304,7 @@ namespace CuaLink.Shared
                 onTunnelData = inspector.OnRequestBytes;
             }
 
-            if (!session.TryRegisterStream(streamId, null, out BoundedStreamWriter writer, replaceExisting: true, onTunnelData: onTunnelData))
+            if (!session.TryRegisterStream(streamId, null, out BoundedStreamWriter writer, replaceExisting: true, onTunnelData: onTunnelData, trackRelayLifetime: true))
             {
                 _debug.Emit("[stream#" + streamId.ToString(CultureInfo.InvariantCulture) + "] REJECTED reason=max_streams");
                 session.SendCloseBestEffort(streamId);
@@ -351,11 +351,22 @@ namespace CuaLink.Shared
                 localClient = new TcpClient { NoDelay = true };
                 try
                 {
-                    await TunnelProtocol.ConnectWithTimeoutAsync(localClient, IPAddress.Loopback, _localDriverPort, _connectTimeoutMs, session.Token).ConfigureAwait(false);
+                    using (var connectCts = TunnelProtocol.CreateLinkedCtsSafe(session.Token))
+                    {
+                        writer.SetCloseRequestedCallback(() => { try { connectCts.Cancel(); } catch { } });
+                        try
+                        {
+                            await TunnelProtocol.ConnectWithTimeoutAsync(localClient, IPAddress.Loopback, _localDriverPort, _connectTimeoutMs, connectCts.Token).ConfigureAwait(false);
+                        }
+                        finally
+                        {
+                            writer.SetCloseRequestedCallback(null);
+                        }
+                    }
                 }
                 catch (Exception ex)
                 {
-                    closeReason = "local_connect_fail";
+                    closeReason = writer.IsClosed ? "closed_before_attach" : "local_connect_fail";
                     _debug.Emit("[stream#" + streamId.ToString(CultureInfo.InvariantCulture) + "] LOCAL_CONNECT_FAIL 127.0.0.1:" + _localDriverPort.ToString(CultureInfo.InvariantCulture) + " " + McpStreamInspector.SanitizeInline(ex.Message, 120));
                     return;
                 }

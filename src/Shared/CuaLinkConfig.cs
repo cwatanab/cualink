@@ -26,6 +26,8 @@ namespace CuaLink.Shared
         public string Token { get; set; } = "";
         public string TunnelToken { get; set; } = "";
         public string HostCertSha256 { get; set; } = "";
+        internal string ExpectedDriverSha256 { get; set; } = "";
+        internal string ExpectedDriverUiaSha256 { get; set; } = "";
 
         public static string GetMcpConfigPath(string configDir)
         {
@@ -80,6 +82,8 @@ namespace CuaLink.Shared
             Token = SanitizeSingleLine(Token);
             TunnelToken = SanitizeSingleLine(TunnelToken);
             HostCertSha256 = TunnelTls.NormalizeFingerprint(SanitizeSingleLine(HostCertSha256));
+            ExpectedDriverSha256 = TunnelTls.NormalizeFingerprint(SanitizeSingleLine(ExpectedDriverSha256));
+            ExpectedDriverUiaSha256 = TunnelTls.NormalizeFingerprint(SanitizeSingleLine(ExpectedDriverUiaSha256));
         }
 
         public static bool TryLoad(string path, out CuaLinkConfig config, out string error)
@@ -236,6 +240,14 @@ namespace CuaLink.Shared
                     cfg.HostCertSha256 = val;
                     sawKnownKey = true;
                 }
+                else if (string.Equals(key, "DriverSha256", StringComparison.OrdinalIgnoreCase))
+                {
+                    cfg.ExpectedDriverSha256 = val;
+                }
+                else if (string.Equals(key, "DriverUiaSha256", StringComparison.OrdinalIgnoreCase))
+                {
+                    cfg.ExpectedDriverUiaSha256 = val;
+                }
             }
 
             hasRecognizedContent = sawTargetSection || sawKnownKey;
@@ -260,8 +272,13 @@ namespace CuaLink.Shared
 
         public void Save(string path)
         {
-            CuaLinkUtil.WriteAllTextAtomic(path, Serialize(), p => CuaLinkUtil.RestrictOwnerOnlyAcl(p, isDirectory: false));
-            CuaLinkUtil.RestrictOwnerOnlyAcl(path, isDirectory: false);
+            Save(path, null);
+        }
+
+        internal void Save(string path, Action<string> log)
+        {
+            Action<string> warn = log != null ? (Action<string>)(msg => log("[WARN] " + msg)) : null;
+            CuaLinkUtil.WriteAllTextAtomic(path, Serialize(), restrictOwnerOnly: true, onAclWarning: warn);
         }
 
         public string Serialize()

@@ -275,7 +275,7 @@ namespace CuaLinkHost
             string hostCertPath = CuaLinkConfig.GetHostCertPath(configDir);
             try
             {
-                using (var cert = TunnelTls.LoadOrCreateHostCertificate(hostCertPath, options.RegenCert, out bool certCreated, out string certFp))
+                using (var cert = TunnelTls.LoadOrCreateHostCertificate(hostCertPath, options.RegenCert, out bool certCreated, out string certFp, log))
                 {
                     if (certCreated)
                         log("Generated host TLS certificate: " + hostCertPath);
@@ -308,7 +308,7 @@ namespace CuaLinkHost
                 {
                     // On 'init' (forceSave), persist CLI overrides to cualink.ini.
                     // On 'run', CLI overrides remain transient and only auto-repaired fields on cfg are persisted.
-                    (forceSave ? effectiveCfg : cfg).Save(configPath);
+                    (forceSave ? effectiveCfg : cfg).Save(configPath, log);
                 }
                 catch (Exception ex)
                 {
@@ -317,8 +317,13 @@ namespace CuaLinkHost
                     return false;
                 }
             }
+            else if (File.Exists(configPath))
+            {
+                if (!CuaLinkUtil.RestrictOwnerOnlyAcl(configPath, isDirectory: false, out string aclErr))
+                    log("[WARN] Could not restrict ACL on config file (" + configPath + "): " + aclErr);
+            }
 
-            if (!McpConfigJson.TryUpdateFile(mcpConfigPath, effectiveCfg.McpForwardPort, effectiveCfg.Token, out _, out string mcpErr))
+            if (!McpConfigJson.TryUpdateFile(mcpConfigPath, effectiveCfg.McpForwardPort, effectiveCfg.Token, out _, out string mcpErr, log))
             {
                 config = effectiveCfg;
                 error = mcpErr;

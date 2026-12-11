@@ -100,7 +100,14 @@ namespace CuaLinkClient
                 return 1;
             }
 
-            return RunClientAsync(baseDir, driverPath, config, options.Debug).GetAwaiter().GetResult();
+            if (options.Ephemeral && CuaLinkUtil.IsAdministrator() &&
+                !SafeFileOps.ArePathAndAncestorsAdminOnlyWritable(baseDir, out string bootAclReason))
+            {
+                CliLogger.ErrorRaw("Error: Refusing to launch elevated driver from non-admin-only bootstrap directory (" + bootAclReason + "): " + baseDir);
+                return 1;
+            }
+
+            return RunClientAsync(baseDir, driverPath, config, options.Debug, options.Ephemeral).GetAwaiter().GetResult();
         }
 
         private static bool TryFetchEphemeralConfig(ClientCliOptions options, out CuaLinkConfig config)
@@ -132,7 +139,7 @@ namespace CuaLinkClient
             return true;
         }
 
-        private static async Task<int> RunClientAsync(string baseDir, string driverPath, CuaLinkConfig config, bool debug)
+        private static async Task<int> RunClientAsync(string baseDir, string driverPath, CuaLinkConfig config, bool debug, bool ephemeral)
         {
             CliLogger.Info("Target: " + config.HostAddress + ":" + config.TunnelPort + " <-> 127.0.0.1:" + config.LocalDriverPort);
             if (debug)
@@ -178,17 +185,24 @@ namespace CuaLinkClient
                             "Local driver port 127.0.0.1:" + config.LocalDriverPort + " is already in use.");
                     }
 
-                    var runId = CuaLinkUtil.GenerateRandomHex(8);
-                    runtimeDir = RuntimeDirectoryManager.CreateAndLock(baseDir, runId, out runtimeLock);
+                    if (ephemeral)
+                        VerifyEphemeralDriverHashes(baseDir, driverPath, config);
 
+                    var runId = CuaLinkUtil.GenerateRandomHex(8);
+                    runtimeDir = RuntimeDirectoryManager.CreateAndLock(baseDir, runId, out runtimeLock, CliLogger.Info);
+
+                    var cleanupRoots = CuaLinkUtil.IsAdministrator()
+                        ? new[] { baseDir, SafeFileOps.GetAdminRuntimeRoot(), SafeFileOps.GetAdminFallbackRuntimeRoot() }
+                        : new[] { baseDir, Path.GetTempPath() };
                     int cleanedStale = RuntimeDirectoryManager.CleanupStaleDirectories(
-                        new[] { baseDir, Path.GetTempPath() },
+                        cleanupRoots,
                         CliLogger.Info);
                     if (cleanedStale > 0)
                     {
                         CliLogger.Info("Cleaned " + cleanedStale.ToString(CultureInfo.InvariantCulture) + " stale runtime director" + (cleanedStale == 1 ? "y" : "ies"));
                     }
-                    var pipeName = @"\\.\pipe\cualink-" + runId;
+                    // Use an independent secret CSPRNG suffix for the named pipe so observing runtimeDir does not leak the pipe name.
+                    var pipeName = @"\\.\pipe\cualink-" + CuaLinkUtil.GenerateRandomHex(16);
                     var pidFile = Path.Combine(runtimeDir, "driver.pid");
 
                     CliLogger.Info("Starting driver: 127.0.0.1:" + config.LocalDriverPort);
@@ -224,6 +238,14 @@ namespace CuaLinkClient
                         }
                         if (await CuaLinkUtil.IsLocalPortOpenAsync(config.LocalDriverPort, DriverPortProbeTimeoutMs, ct).ConfigureAwait(false))
                         {
+                            if (!SafeFileOps.IsLocalPortOwnedByProcess(config.LocalDriverPort, driverProc.Id, out int? ownerPid))
+                            {
+                                throw new InvalidOperationException(
+                                    "Local driver port 127.0.0.1:" + config.LocalDriverPort +
+                                    " is owned by an unexpected process (PID " +
+                                    (ownerPid.HasValue ? ownerPid.Value.ToString(CultureInfo.InvariantCulture) : "unknown") +
+                                    ", expected cua-driver PID " + driverProc.Id.ToString(CultureInfo.InvariantCulture) + ").");
+                            }
                             ready = true;
                             break;
                         }
@@ -287,10 +309,17 @@ namespace CuaLinkClient
                         runtimeLock = null;
                     }
 
-                    if (!string.IsNullOrEmpty(runtimeDir) &&
-                        !CuaLinkUtil.TryDeleteDirectoryForcefully(runtimeDir, out string deleteErr))
+                    if (!string.IsNullOrEmpty(runtimeDir))
                     {
-                        CliLogger.Info("[WARN] Failed to remove runtime directory (" + runtimeDir + "): " + deleteErr);
+                        if (CuaLinkUtil.IsAdministrator() &&
+                            !SafeFileOps.ArePathAndAncestorsAdminOnlyWritable(runtimeDir, out string runtimeAclReason))
+                        {
+                            CliLogger.Info("[WARN] Skipped elevated removal of non-admin-only runtime directory (" + runtimeAclReason + "): " + runtimeDir);
+                        }
+                        else if (!CuaLinkUtil.TryDeleteDirectoryForcefully(runtimeDir, out string deleteErr))
+                        {
+                            CliLogger.Info("[WARN] Failed to remove runtime directory (" + runtimeDir + "): " + deleteErr);
+                        }
                     }
 
                     CliLogger.Info("Stopped");
@@ -303,6 +332,26 @@ namespace CuaLinkClient
             }
 
             return Volatile.Read(ref exitCode);
+        }
+
+        private static void VerifyEphemeralDriverHashes(string baseDir, string driverPath, CuaLinkConfig config)
+        {
+            if (TunnelTls.IsValidFingerprint(config.ExpectedDriverSha256))
+            {
+                var actual = SafeFileOps.ComputeFileSha256Hex(driverPath);
+                if (!string.Equals(actual, config.ExpectedDriverSha256, StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidOperationException("cua-driver.exe SHA-256 verification failed.");
+            }
+
+            if (TunnelTls.IsValidFingerprint(config.ExpectedDriverUiaSha256))
+            {
+                var uiaPath = Path.Combine(baseDir, "cua-driver-uia.exe");
+                if (!File.Exists(uiaPath))
+                    throw new FileNotFoundException("cua-driver-uia.exe not found for integrity verification: " + uiaPath);
+                var actualUia = SafeFileOps.ComputeFileSha256Hex(uiaPath);
+                if (!string.Equals(actualUia, config.ExpectedDriverUiaSha256, StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidOperationException("cua-driver-uia.exe SHA-256 verification failed.");
+            }
         }
 
         private static ProcessStartInfo BuildDriverStartInfo(

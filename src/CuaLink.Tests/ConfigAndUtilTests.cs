@@ -39,6 +39,11 @@ namespace CuaLink.Tests
             yield return TestCase.Sync("Util_HexAndFixedTimeAndBufferScrubbing", Util_HexAndFixedTimeAndBufferScrubbing);
             yield return TestCase.Sync("Config_OversizedFilesRejected_AndEscapeJsonFastPath", Config_OversizedFilesRejected_AndEscapeJsonFastPath);
             yield return TestCase.Sync("Config_IsValidToken_RejectsCrlfAndNull_AndEmptyPfxRejected", Config_IsValidToken_RejectsCrlfAndNull_AndEmptyPfxRejected);
+            yield return TestCase.Sync("Security_PfxDpapiProtected_AndLegacyMigrated", Security_PfxDpapiProtected_AndLegacyMigrated);
+            yield return TestCase.Sync("Security_SafeFileOps_ReparseSafeDelete_AndPortPidCheck", Security_SafeFileOps_ReparseSafeDelete_AndPortPidCheck);
+            yield return TestCase.Sync("Security_AdminOnlyAclCheck_RejectsUserWritableTemp", Security_AdminOnlyAclCheck_RejectsUserWritableTemp);
+            yield return TestCase.Sync("Security_McpConfigJson_TightensAclOnUnchanged", Security_McpConfigJson_TightensAclOnUnchanged);
+            yield return TestCase.Sync("Security_SafeFileOps_GenericRightsMasks_AndFallbackRoot", Security_SafeFileOps_GenericRightsMasks_AndFallbackRoot);
         }
 
         private static void Config_Defaults_AreValid()
@@ -476,6 +481,196 @@ namespace CuaLink.Tests
             {
                 CuaLinkUtil.DeleteDirectoryForcefully(dir);
             }
+        }
+
+        private static void Security_PfxDpapiProtected_AndLegacyMigrated()
+        {
+            var dir = TestUtil.CreateTempDir();
+            try
+            {
+                var pfxPath = Path.Combine(dir, CuaLinkConfig.HostCertFileName);
+                string fp1;
+                using (var cert = TunnelTls.LoadOrCreateHostCertificate(pfxPath, regenerate: false, out bool created, out fp1))
+                {
+                    TestUtil.Assert(created, "Should create new host PFX");
+                    TestUtil.Assert(cert.HasPrivateKey, "Loaded cert must have private key");
+                }
+
+                var raw = File.ReadAllBytes(pfxPath);
+                TestUtil.Assert(raw.Length > 8 && Encoding.ASCII.GetString(raw, 0, 8) == "CLDPAPI1", "Host PFX must be DPAPI-wrapped with CLDPAPI1 header");
+                TestUtil.AssertThrows<System.Security.Cryptography.CryptographicException>(
+                    () => new System.Security.Cryptography.X509Certificates.X509Certificate2(raw, ""),
+                    "DPAPI-protected PFX must not parse as raw empty-password PKCS#12");
+
+                // Write a legacy raw empty-password PFX and verify LoadOrCreateHostCertificate transparently migrates it.
+                var legacyPath = Path.Combine(dir, "legacy.pfx");
+                string legacyFp;
+                using (var tmp = TunnelTls.CreateEphemeralTestCertificate(out legacyFp))
+                {
+                    File.WriteAllBytes(legacyPath, tmp.Export(System.Security.Cryptography.X509Certificates.X509ContentType.Pfx, ""));
+                }
+
+                var logs = new List<string>();
+                using (var migrated = TunnelTls.LoadOrCreateHostCertificate(legacyPath, regenerate: false, out bool created2, out string fp2, logs.Add))
+                {
+                    TestUtil.Assert(!created2, "Legacy PFX should be loaded, not regenerated");
+                    TestUtil.Assert(fp2 == legacyFp, "Fingerprint must remain identical across DPAPI migration");
+                    TestUtil.Assert(migrated.HasPrivateKey, "Migrated cert must have private key");
+                }
+
+                var migratedRaw = File.ReadAllBytes(legacyPath);
+                TestUtil.Assert(migratedRaw.Length > 8 && Encoding.ASCII.GetString(migratedRaw, 0, 8) == "CLDPAPI1", "Legacy PFX must be migrated to DPAPI header");
+            }
+            finally
+            {
+                CuaLinkUtil.DeleteDirectoryForcefully(dir);
+            }
+        }
+
+        private static void Security_SafeFileOps_ReparseSafeDelete_AndPortPidCheck()
+        {
+            var dir = TestUtil.CreateTempDir();
+            try
+            {
+                // Verify handle-based deletion removes nested read-only files cleanly.
+                var nested = Path.Combine(dir, "sub", "deep");
+                Directory.CreateDirectory(nested);
+                var roFile = Path.Combine(nested, "readonly.txt");
+                File.WriteAllText(roFile, "secret");
+                File.SetAttributes(roFile, FileAttributes.ReadOnly);
+                TestUtil.Assert(CuaLinkUtil.TryDeleteDirectoryForcefully(Path.Combine(dir, "sub"), out string err), "Reparse-safe delete must succeed: " + err);
+                TestUtil.Assert(!Directory.Exists(Path.Combine(dir, "sub")), "Directory must be removed");
+
+                // Verify directory junction removal deletes only the junction and preserves target files.
+                var targetDir = Path.Combine(dir, "target");
+                Directory.CreateDirectory(targetDir);
+                var sentinel = Path.Combine(targetDir, "keep.txt");
+                File.WriteAllText(sentinel, "do-not-delete");
+
+                var victimParent = Path.Combine(dir, "victim");
+                Directory.CreateDirectory(victimParent);
+                var junctionPath = Path.Combine(victimParent, "link");
+                var mk = Process.Start(new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "cmd.exe"),
+                    "/d /c mklink /J \"" + junctionPath + "\" \"" + targetDir + "\"")
+                {
+                    UseShellExecute = false,
+                    CreateNoWindow = true
+                });
+                mk.WaitForExit(5000);
+                if (mk.ExitCode == 0 && Directory.Exists(junctionPath))
+                {
+                    TestUtil.Assert(CuaLinkUtil.TryDeleteDirectoryForcefully(victimParent, out string jErr), "Junction parent delete must succeed: " + jErr);
+                    TestUtil.Assert(!Directory.Exists(victimParent), "Junction parent must be removed");
+                    TestUtil.Assert(File.Exists(sentinel), "Reparse-safe delete must NEVER delete files inside a junction target");
+                }
+
+                // Verify GetExtendedTcpTable listener PID verification.
+                var listener = new TcpListener(IPAddress.Loopback, 0);
+                listener.Start();
+                try
+                {
+                    int port = ((IPEndPoint)listener.LocalEndpoint).Port;
+                    int myPid = Process.GetCurrentProcess().Id;
+                    TestUtil.Assert(SafeFileOps.IsLocalPortOwnedByProcess(port, myPid, out int? ownerPid) && ownerPid == myPid,
+                        "Bound loopback port must be reported as owned by current process PID");
+                    TestUtil.Assert(!SafeFileOps.IsLocalPortOwnedByProcess(port, myPid + 999999, out int? otherPid) && otherPid == myPid,
+                        "Wrong expected PID must be rejected");
+                }
+                finally
+                {
+                    listener.Stop();
+                }
+            }
+            finally
+            {
+                CuaLinkUtil.DeleteDirectoryForcefully(dir);
+            }
+        }
+
+        private static void Security_AdminOnlyAclCheck_RejectsUserWritableTemp()
+        {
+            var dir = TestUtil.CreateTempDir();
+            try
+            {
+                // %TEMP% is owned by / writable by the current user, never Administrators/SYSTEM-only.
+                TestUtil.Assert(!SafeFileOps.ArePathAndAncestorsAdminOnlyWritable(dir, out string reason),
+                    "User-writable temp directory must fail admin-only ACL verification");
+                TestUtil.Assert(!string.IsNullOrEmpty(reason), "Rejection reason must be populated");
+
+                // Real RegisterDeleteOnReboot must refuse to queue a user-writable temp bootstrap directory.
+                var bootId = "0123456789abcdef";
+                var bootDir = Path.Combine(dir, BootDirectoryManager.DirectoryPrefix + bootId);
+                Directory.CreateDirectory(bootDir);
+                File.WriteAllText(Path.Combine(bootDir, BootDirectoryManager.MarkerFileName), bootId, Encoding.ASCII);
+
+                var origLauncher = BootDirectoryManager.SelfDeleteLauncher;
+                try
+                {
+                    BootDirectoryManager.SelfDeleteLauncher = _ => false;
+                    bool scheduled = BootDirectoryManager.ScheduleSelfDelete(bootDir, sessionEnding: true, log: null);
+                    TestUtil.Assert(!scheduled, "RegisterDeleteOnReboot must refuse user-writable temp directory");
+                }
+                finally
+                {
+                    BootDirectoryManager.SelfDeleteLauncher = origLauncher;
+                }
+            }
+            finally
+            {
+                CuaLinkUtil.DeleteDirectoryForcefully(dir);
+            }
+        }
+
+        private static void Security_McpConfigJson_TightensAclOnUnchanged()
+        {
+            var dir = TestUtil.CreateTempDir();
+            try
+            {
+                var path = Path.Combine(dir, "mcp_config.json");
+                var token = CuaLinkUtil.GenerateToken();
+                TestUtil.Assert(McpConfigJson.TryUpdateFile(path, 18080, token, out bool updated1, out string err1) && updated1, "Initial write: " + err1);
+
+                // Loosen ACL by adding BuiltinUsers Read, then re-run TryUpdateFile with identical values (!changed path).
+                var acl = File.GetAccessControl(path);
+                acl.AddAccessRule(new System.Security.AccessControl.FileSystemAccessRule(
+                    new System.Security.Principal.SecurityIdentifier(System.Security.Principal.WellKnownSidType.BuiltinUsersSid, null),
+                    System.Security.AccessControl.FileSystemRights.Read,
+                    System.Security.AccessControl.AccessControlType.Allow));
+                File.SetAccessControl(path, acl);
+
+                TestUtil.Assert(SafeFileOps.CheckConfigFilePermissions(path, out bool readBefore, out _, out _) && readBefore, "Precondition: Users read should be detected");
+
+                TestUtil.Assert(McpConfigJson.TryUpdateFile(path, 18080, token, out bool updated2, out string err2) && !updated2, "Unchanged update: " + err2);
+                TestUtil.Assert(SafeFileOps.CheckConfigFilePermissions(path, out bool readAfter, out _, out _) && !readAfter, "Unchanged TryUpdateFile must still tighten owner-only ACL");
+            }
+            finally
+            {
+                CuaLinkUtil.DeleteDirectoryForcefully(dir);
+            }
+        }
+
+        private static void Security_SafeFileOps_GenericRightsMasks_AndFallbackRoot()
+        {
+            const uint GenericAll = 0x10000000u;
+            const uint GenericWrite = 0x40000000u;
+            const uint GenericRead = 0x80000000u;
+
+            var t = typeof(SafeFileOps);
+            var flags = BindingFlags.NonPublic | BindingFlags.Static;
+            uint writeMask = unchecked((uint)(int)t.GetField("WriteOrModifyRights", flags).GetValue(null));
+            uint ancestorMask = unchecked((uint)(int)t.GetField("AncestorHijackRights", flags).GetValue(null));
+            uint readMask = unchecked((uint)(int)t.GetField("ReadDataRights", flags).GetValue(null));
+
+            TestUtil.Assert((writeMask & GenericAll) != 0 && (writeMask & GenericWrite) != 0,
+                "WriteOrModifyRights must include GENERIC_ALL and GENERIC_WRITE");
+            TestUtil.Assert((ancestorMask & GenericAll) != 0,
+                "AncestorHijackRights must include GENERIC_ALL");
+            TestUtil.Assert((readMask & GenericRead) != 0 && (readMask & GenericAll) != 0,
+                "ReadDataRights must include GENERIC_READ and GENERIC_ALL");
+
+            var fallbackRoot = SafeFileOps.GetAdminFallbackDataRoot();
+            TestUtil.Assert(fallbackRoot.IndexOf(@"System32\config\systemprofile\AppData\Local\CuaLink", StringComparison.OrdinalIgnoreCase) >= 0,
+                "Fallback admin root must reside under systemprofile AppData\\Local\\CuaLink: " + fallbackRoot);
         }
     }
 }

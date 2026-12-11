@@ -100,41 +100,19 @@ namespace CuaLink.Shared
             return "cualink-" + GenerateRandomHex(32);
         }
 
-        internal static void RestrictOwnerOnlyAcl(string path, bool isDirectory)
+        internal static bool RestrictOwnerOnlyAcl(string path, bool isDirectory)
         {
-            if (string.IsNullOrWhiteSpace(path)) return;
-            try
-            {
-                FileSystemSecurity security = isDirectory ? (FileSystemSecurity)new DirectorySecurity() : new FileSecurity();
-                security.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
-                InheritanceFlags inherit = isDirectory
-                    ? InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit
-                    : InheritanceFlags.None;
+            return SafeFileOps.RestrictOwnerOnlyAcl(path, isDirectory, out _);
+        }
 
-                using (var identity = WindowsIdentity.GetCurrent())
-                {
-                    if (identity?.User != null)
-                    {
-                        security.AddAccessRule(new FileSystemAccessRule(
-                            identity.User, FileSystemRights.FullControl, inherit, PropagationFlags.None, AccessControlType.Allow));
-                    }
-                }
-                security.AddAccessRule(new FileSystemAccessRule(
-                    new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null),
-                    FileSystemRights.FullControl, inherit, PropagationFlags.None, AccessControlType.Allow));
-                security.AddAccessRule(new FileSystemAccessRule(
-                    new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null),
-                    FileSystemRights.FullControl, inherit, PropagationFlags.None, AccessControlType.Allow));
+        internal static bool RestrictOwnerOnlyAcl(string path, bool isDirectory, out string error)
+        {
+            return SafeFileOps.RestrictOwnerOnlyAcl(path, isDirectory, out error);
+        }
 
-                if (isDirectory)
-                    Directory.SetAccessControl(path, (DirectorySecurity)security);
-                else
-                    File.SetAccessControl(path, (FileSecurity)security);
-            }
-            catch
-            {
-                // Best effort on non-NTFS filesystems or restricted environments.
-            }
+        internal static bool RestrictAdminOnlyAcl(string path, bool isDirectory, out string error)
+        {
+            return SafeFileOps.RestrictAdminOnlyAcl(path, isDirectory, out error);
         }
 
         public static string BuildMcpConfigJson(int mcpForwardPort, string token)
@@ -159,12 +137,12 @@ namespace CuaLink.Shared
         /// </summary>
         public static void WriteAllTextAtomic(string path, string content)
         {
-            WriteAllBytesAtomic(path, Utf8NoBom.GetBytes(content ?? ""));
+            WriteAllBytesAtomic(path, Utf8NoBom.GetBytes(content ?? ""), restrictOwnerOnly: false, onAclWarning: null);
         }
 
-        internal static void WriteAllTextAtomic(string path, string content, Action<string> prepareTempFile)
+        internal static void WriteAllTextAtomic(string path, string content, bool restrictOwnerOnly, Action<string> onAclWarning = null)
         {
-            WriteAllBytesAtomic(path, Utf8NoBom.GetBytes(content ?? ""), prepareTempFile);
+            WriteAllBytesAtomic(path, Utf8NoBom.GetBytes(content ?? ""), restrictOwnerOnly, onAclWarning);
         }
 
         /// <summary>
@@ -172,10 +150,10 @@ namespace CuaLink.Shared
         /// </summary>
         public static void WriteAllBytesAtomic(string path, byte[] bytes)
         {
-            WriteAllBytesAtomic(path, bytes, null);
+            WriteAllBytesAtomic(path, bytes, restrictOwnerOnly: false, onAclWarning: null);
         }
 
-        internal static void WriteAllBytesAtomic(string path, byte[] bytes, Action<string> prepareTempFile)
+        internal static void WriteAllBytesAtomic(string path, byte[] bytes, bool restrictOwnerOnly, Action<string> onAclWarning = null)
         {
             if (string.IsNullOrWhiteSpace(path))
                 throw new ArgumentException("File path must not be empty.", nameof(path));
@@ -186,23 +164,31 @@ namespace CuaLink.Shared
                 Directory.CreateDirectory(dir);
 
             var tempPath = path + "." + GenerateRandomHex(6) + ".tmp";
+            bool tempAclAppliedAtCreate = false;
             try
             {
-                using (var fs = new FileStream(tempPath, FileMode.CreateNew, FileAccess.Write, FileShare.None, 4096, FileOptions.WriteThrough))
+                using (var fs = CreateTempFileStream(tempPath, restrictOwnerOnly, out tempAclAppliedAtCreate, out string createAclErr))
                 {
                     if (payload.Length > 0)
                         fs.Write(payload, 0, payload.Length);
                     fs.Flush(true);
+                    if (restrictOwnerOnly && !tempAclAppliedAtCreate && !string.IsNullOrEmpty(createAclErr))
+                        onAclWarning?.Invoke("Could not apply owner-only ACL at creation on " + path + ": " + createAclErr);
                 }
 
-                prepareTempFile?.Invoke(tempPath);
+                if (restrictOwnerOnly && !tempAclAppliedAtCreate)
+                {
+                    if (!RestrictOwnerOnlyAcl(tempPath, isDirectory: false, out string tempErr))
+                        onAclWarning?.Invoke("Could not restrict ACL on temp file for " + path + ": " + tempErr);
+                }
 
+                bool replaced = false;
                 if (File.Exists(path))
                 {
                     try
                     {
                         File.Replace(tempPath, path, null, ignoreMetadataErrors: true);
-                        return;
+                        replaced = true;
                     }
                     catch (FileNotFoundException)
                     {
@@ -210,13 +196,23 @@ namespace CuaLink.Shared
                     }
                 }
 
-                try
+                if (!replaced)
                 {
-                    File.Move(tempPath, path);
+                    try
+                    {
+                        File.Move(tempPath, path);
+                    }
+                    catch (IOException) when (File.Exists(path))
+                    {
+                        File.Replace(tempPath, path, null, ignoreMetadataErrors: true);
+                        replaced = true;
+                    }
                 }
-                catch (IOException) when (File.Exists(path))
+
+                if (restrictOwnerOnly && (replaced || !tempAclAppliedAtCreate))
                 {
-                    File.Replace(tempPath, path, null, ignoreMetadataErrors: true);
+                    if (!RestrictOwnerOnlyAcl(path, isDirectory: false, out string dstErr))
+                        onAclWarning?.Invoke("Could not restrict ACL on " + path + ": " + dstErr);
                 }
             }
             catch
@@ -224,6 +220,35 @@ namespace CuaLink.Shared
                 TryDeleteFile(tempPath);
                 throw;
             }
+        }
+
+        private static FileStream CreateTempFileStream(string tempPath, bool restrictOwnerOnly, out bool aclAppliedAtCreate, out string aclError)
+        {
+            aclAppliedAtCreate = false;
+            aclError = null;
+            if (restrictOwnerOnly)
+            {
+                try
+                {
+                    var security = SafeFileOps.BuildOwnerOnlyFileSecurity();
+                    var fs = new FileStream(
+                        tempPath,
+                        FileMode.CreateNew,
+                        FileSystemRights.WriteData | FileSystemRights.AppendData | FileSystemRights.WriteAttributes | FileSystemRights.WriteExtendedAttributes | FileSystemRights.ReadPermissions | FileSystemRights.ChangePermissions,
+                        FileShare.None,
+                        4096,
+                        FileOptions.WriteThrough,
+                        security);
+                    aclAppliedAtCreate = true;
+                    return fs;
+                }
+                catch (Exception ex) when (!File.Exists(tempPath))
+                {
+                    // Non-NTFS or restricted environment: fall back to standard creation and report warning.
+                    aclError = ex.Message;
+                }
+            }
+            return new FileStream(tempPath, FileMode.CreateNew, FileAccess.Write, FileShare.None, 4096, FileOptions.WriteThrough);
         }
 
         private static void TryDeleteFile(string path)
@@ -298,8 +323,7 @@ namespace CuaLink.Shared
                 try
                 {
                     if (!Directory.Exists(dir)) return true;
-                    ClearReadOnlyAttributes(dir);
-                    Directory.Delete(dir, true);
+                    SafeFileOps.DeleteDirectoryReparseSafe(dir);
                     return !Directory.Exists(dir);
                 }
                 catch (Exception ex)
@@ -315,67 +339,6 @@ namespace CuaLink.Shared
 
             error = lastEx != null ? lastEx.Message : "Directory still exists after deletion attempts.";
             return false;
-        }
-
-        private static void ClearReadOnlyAttributes(string rootDir)
-        {
-            var stack = new Stack<DirectoryInfo>();
-            try
-            {
-                var root = new DirectoryInfo(rootDir);
-                if (!root.Exists) return;
-                stack.Push(root);
-            }
-            catch
-            {
-                return;
-            }
-
-            while (stack.Count > 0)
-            {
-                var current = stack.Pop();
-                FileAttributes attrs;
-                try
-                {
-                    attrs = current.Attributes;
-                    if ((attrs & FileAttributes.ReadOnly) != 0)
-                        current.Attributes = attrs & ~FileAttributes.ReadOnly;
-                }
-                catch
-                {
-                    continue;
-                }
-
-                // Never traverse into junctions or symlinks to avoid touching files outside the runtime folder.
-                if ((attrs & FileAttributes.ReparsePoint) != 0)
-                    continue;
-
-                try
-                {
-                    foreach (var file in current.EnumerateFiles())
-                    {
-                        try
-                        {
-                            var fileAttrs = file.Attributes;
-                            if ((fileAttrs & FileAttributes.ReparsePoint) != 0)
-                                continue;
-                            if ((fileAttrs & FileAttributes.ReadOnly) != 0)
-                                file.Attributes = fileAttrs & ~FileAttributes.ReadOnly;
-                        }
-                        catch { }
-                    }
-                }
-                catch { }
-
-                try
-                {
-                    foreach (var subDir in current.EnumerateDirectories())
-                    {
-                        stack.Push(subDir);
-                    }
-                }
-                catch { }
-            }
         }
     }
 }

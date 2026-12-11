@@ -125,6 +125,34 @@ namespace CuaLinkClient
                 return false;
             }
 
+            if (File.Exists(ConfigPath))
+            {
+                if (!SafeFileOps.CheckConfigFilePermissions(ConfigPath, out bool readableByOthers, out bool writableByOthers, out string aclDetail))
+                {
+                    log?.Invoke("[WARN] Could not verify permissions on config file (" + ConfigPath + "): " + aclDetail);
+                }
+                else if (readableByOthers || writableByOthers)
+                {
+                    if (writableByOthers && CuaLinkUtil.IsAdministrator())
+                    {
+                        config = new CuaLinkConfig();
+                        error = "Refusing to load config file writable by other users while running elevated (" + ConfigPath + "): " + aclDetail + ".";
+                        return false;
+                    }
+
+                    // Try to tighten ACLs on writable NTFS volumes; re-check afterward.
+                    CuaLinkUtil.RestrictOwnerOnlyAcl(ConfigPath, isDirectory: false, out _);
+                    if (!SafeFileOps.CheckConfigFilePermissions(ConfigPath, out readableByOthers, out writableByOthers, out aclDetail))
+                    {
+                        log?.Invoke("[WARN] Could not re-verify permissions on config file (" + ConfigPath + "): " + aclDetail);
+                    }
+                    else if (readableByOthers || writableByOthers)
+                    {
+                        log?.Invoke("[WARN] Config file has permissive permissions (" + ConfigPath + "): " + aclDetail + ". Restrict NTFS ACLs to the current user/Administrators.");
+                    }
+                }
+            }
+
             if (!CuaLinkConfig.TryLoad(ConfigPath, out CuaLinkConfig cfg, out string loadErr, out var loadWarnings))
             {
                 config = cfg;

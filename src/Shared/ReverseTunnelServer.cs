@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
 using System.Net;
@@ -36,6 +37,9 @@ namespace CuaLink.Shared
 
         private readonly object _sessionLock = new object();
         private readonly object _notifyLock = new object();
+        private readonly object _pendingAuthLock = new object();
+        private readonly Dictionary<IPAddress, int> _pendingAuthByIp = new Dictionary<IPAddress, int>();
+        private readonly SemaphoreSlim _http503RejectSlots = new SemaphoreSlim(8, 8);
         private TunnelSession _activeSession;
         private string _activeSessionRemoteEp;
         private int _pendingAuthCount;
@@ -155,9 +159,8 @@ namespace CuaLink.Shared
                     var remoteIpEndPoint = client.Client.RemoteEndPoint as IPEndPoint;
                     var remoteEp = remoteIpEndPoint?.ToString() ?? client.Client.RemoteEndPoint?.ToString() ?? "unknown";
                     var remoteIp = NormalizeIpAddress(remoteIpEndPoint?.Address);
-                    if (Interlocked.Increment(ref _pendingAuthCount) > TunnelProtocol.MaxPendingAuthConnections)
+                    if (!TryAcquirePendingAuthSlot(remoteIp))
                     {
-                        Interlocked.Decrement(ref _pendingAuthCount);
                         _log("[WARN] Rejected control connection (too many pending auth connections): " + remoteEp);
                         TunnelProtocol.CloseQuietly(client);
                         continue;
@@ -187,106 +190,131 @@ namespace CuaLink.Shared
             TunnelSession session = null;
             bool pendingAuthHeld = true;
             bool replacedConnectedSession = false;
+            Action releasePendingAuthOnce = () =>
+            {
+                if (pendingAuthHeld)
+                {
+                    pendingAuthHeld = false;
+                    ReleasePendingAuthSlot(remoteIp);
+                }
+            };
 
             try
             {
                 sessionCts = TunnelProtocol.CreateLinkedCtsSafe(serverCt);
                 var bootstrap = _bootstrap;
                 System.IO.Stream controlStream;
-                if (bootstrap == null)
-                {
-                    controlStream = await TunnelTls.AuthenticateServerAsync(client, _serverCertificate, _authTimeoutMs, sessionCts.Token).ConfigureAwait(false);
-                }
-                else
-                {
-                    var rawStream = client.GetStream();
-                    int first = await ReadFirstByteAsync(client, rawStream, BootstrapService.PeekTimeoutMs, sessionCts.Token).ConfigureAwait(false);
-                    if (first < 0)
-                        return;
-                    var initialWrapped = new PrependByteStream(rawStream, new[] { (byte)first });
-                    if (first == 'G')
-                    {
-                        Interlocked.Decrement(ref _pendingAuthCount);
-                        pendingAuthHeld = false;
-                        await RunBootstrapAsync(bootstrap, client, initialWrapped, false, remoteEp, remoteIp, sessionCts.Token).ConfigureAwait(false);
-                        return;
-                    }
-                    if (first != 0x16)
-                    {
-                        try { initialWrapped.Dispose(); } catch { }
-                        return;
-                    }
+                int preAuthDeadlineMs = bootstrap == null
+                    ? _authTimeoutMs
+                    : Math.Max(_authTimeoutMs, BootstrapService.PeekTimeoutMs);
 
-                    var ssl = await TunnelTls.AuthenticateServerAsync(client, initialWrapped, _serverCertificate, _authTimeoutMs, sessionCts.Token).ConfigureAwait(false);
-                    var firstApp = new byte[1];
-                    int got;
-                    try
-                    {
-                        got = await TunnelProtocol.RunSocketIoWithTimeoutAsync(
-                            client, _authTimeoutMs, "TLS first byte read timed out", sessionCts.Token,
-                            token => ssl.ReadAsync(firstApp, 0, 1, token)).ConfigureAwait(false);
-                    }
-                    catch
-                    {
-                        try { ssl.Dispose(); } catch { }
-                        throw;
-                    }
-                    if (got != 1)
-                    {
-                        try { ssl.Dispose(); } catch { }
-                        return;
-                    }
-                    var wrapped = new PrependByteStream(ssl, firstApp);
-                    if (firstApp[0] == 'G')
-                    {
-                        Interlocked.Decrement(ref _pendingAuthCount);
-                        pendingAuthHeld = false;
-                        await RunBootstrapAsync(bootstrap, client, wrapped, true, remoteEp, remoteIp, sessionCts.Token).ConfigureAwait(false);
-                        return;
-                    }
-                    if (firstApp[0] != (byte)TunnelFrameType.Auth)
-                    {
-                        try { wrapped.Dispose(); } catch { }
-                        return;
-                    }
-                    controlStream = wrapped;
-                }
-                session = new TunnelSession(client, controlStream, sessionCts, maxConcurrentStreams: _maxConcurrentStreams, halfCloseIdleTimeoutMs: 350, requireActivation: true);
+                using (var preAuthCts = TunnelProtocol.CreateLinkedCtsSafe(sessionCts.Token))
+                {
+                    preAuthCts.CancelAfter(preAuthDeadlineMs);
+                    var preAuthCt = preAuthCts.Token;
 
-                var authFrame = await session.ReadFrameAsync(_authTimeoutMs, TunnelProtocol.MaxAuthPayloadBytes).ConfigureAwait(false);
-                bool authMatched = false;
-                if (authFrame.HasValue)
-                {
-                    try
+                    if (bootstrap == null)
                     {
-                        authMatched = authFrame.Value.Type == TunnelFrameType.Auth &&
-                            TunnelProtocol.FixedTimeEquals(authFrame.Value.Payload, _expectedTokenBytes);
+                        controlStream = await TunnelTls.AuthenticateServerAsync(client, _serverCertificate, preAuthDeadlineMs, preAuthCt).ConfigureAwait(false);
                     }
-                    finally
+                    else
                     {
-                        if (authFrame.Value.Payload.Length > 0)
-                            Array.Clear(authFrame.Value.Payload, 0, authFrame.Value.Payload.Length);
+                        var rawStream = client.GetStream();
+                        int first = await ReadFirstByteAsync(client, rawStream, BootstrapService.PeekTimeoutMs, preAuthCt).ConfigureAwait(false);
+                        if (first < 0)
+                            return;
+                        var initialWrapped = new PrependByteStream(rawStream, new[] { (byte)first });
+                        if (first == 'G')
+                        {
+                            // Reject plaintext HTTP immediately while remaining bounded by _pendingAuthCount (no bootstrap slot, no 2s drain).
+                            await bootstrap.WriteImmediatePlaintextRejectAsync(client, initialWrapped, preAuthCt).ConfigureAwait(false);
+                            return;
+                        }
+                        if (first != 0x16)
+                        {
+                            try { initialWrapped.Dispose(); } catch { }
+                            return;
+                        }
+
+                        var ssl = await TunnelTls.AuthenticateServerAsync(client, initialWrapped, _serverCertificate, preAuthDeadlineMs, preAuthCt).ConfigureAwait(false);
+                        var firstApp = new byte[1];
+                        int got;
+                        try
+                        {
+                            got = await TunnelProtocol.RunSocketIoWithTimeoutAsync(
+                                client, preAuthDeadlineMs, "TLS first byte read timed out", preAuthCt,
+                                token => ssl.ReadAsync(firstApp, 0, 1, token)).ConfigureAwait(false);
+                        }
+                        catch
+                        {
+                            try { ssl.Dispose(); } catch { }
+                            throw;
+                        }
+                        if (got != 1)
+                        {
+                            try { ssl.Dispose(); } catch { }
+                            return;
+                        }
+                        var wrapped = new PrependByteStream(ssl, firstApp);
+                        if (firstApp[0] == 'G')
+                        {
+                            if (bootstrap.State != BootstrapState.Active)
+                            {
+                                await bootstrap.WriteImmediatePlaintextRejectAsync(client, wrapped, preAuthCt).ConfigureAwait(false);
+                                return;
+                            }
+                            releasePendingAuthOnce();
+                            await RunBootstrapAsync(bootstrap, client, wrapped, true, remoteEp, remoteIp, sessionCts.Token).ConfigureAwait(false);
+                            return;
+                        }
+                        if (firstApp[0] != (byte)TunnelFrameType.Auth)
+                        {
+                            try { wrapped.Dispose(); } catch { }
+                            return;
+                        }
+                        controlStream = wrapped;
                     }
-                }
-                if (!authMatched)
-                {
-                    _log("Rejected connection due to authentication failure: " + remoteEp);
+                    session = new TunnelSession(client, controlStream, sessionCts, maxConcurrentStreams: _maxConcurrentStreams, halfCloseIdleTimeoutMs: 350, requireActivation: true);
+
+                    TunnelFrame? authFrame;
+                    using (TunnelProtocol.SafeRegister(preAuthCt, () => session.Abort()))
+                    {
+                        authFrame = await session.ReadFrameAsync(preAuthDeadlineMs, TunnelProtocol.MaxAuthPayloadBytes).ConfigureAwait(false);
+                    }
+                    bool authMatched = false;
                     if (authFrame.HasValue)
                     {
                         try
                         {
-                            await session.WriteFrameAsync(TunnelFrameType.AuthFailed, 0, null, 0, 0, _authTimeoutMs).ConfigureAwait(false);
-                            await DrainRejectFrameAsync(client, session.ControlStream, sessionCts.Token).ConfigureAwait(false);
+                            authMatched = authFrame.Value.Type == TunnelFrameType.Auth &&
+                                TunnelProtocol.FixedTimeEquals(authFrame.Value.Payload, _expectedTokenBytes);
                         }
-                        catch { }
+                        finally
+                        {
+                            if (authFrame.Value.Payload.Length > 0)
+                                Array.Clear(authFrame.Value.Payload, 0, authFrame.Value.Payload.Length);
+                        }
                     }
-                    return;
+                    if (!authMatched)
+                    {
+                        _log("Rejected connection due to authentication failure: " + remoteEp);
+                        if (authFrame.HasValue)
+                        {
+                            try
+                            {
+                                await session.WriteFrameAsync(TunnelFrameType.AuthFailed, 0, null, 0, 0, _authTimeoutMs).ConfigureAwait(false);
+                                await DrainRejectFrameAsync(client, session.ControlStream, sessionCts.Token).ConfigureAwait(false);
+                            }
+                            catch { }
+                        }
+                        return;
+                    }
                 }
 
-                Interlocked.Decrement(ref _pendingAuthCount);
-                pendingAuthHeld = false;
                 bootstrap?.DisableAfterTunnelAuth();
 
+                // Keep pending-auth slot held through TryReserveSessionAsync and Busy reject-drain
+                // so a peer with TunnelToken cannot accumulate unbounded concurrent Busy sessions.
                 var reserveResult = await TryReserveSessionAsync(session, remoteEp, sessionCts.Token).ConfigureAwait(false);
                 replacedConnectedSession = reserveResult.ReplacedConnectedSession;
                 if (!reserveResult.Reserved)
@@ -303,6 +331,8 @@ namespace CuaLink.Shared
                     }
                     return;
                 }
+
+                releasePendingAuthOnce();
 
                 // Send AuthOk before exposing session to forward streams so Open frames can never overtake AuthOk.
                 await session.WriteFrameAsync(TunnelFrameType.AuthOk, 0, null, 0, 0, _authTimeoutMs).ConfigureAwait(false);
@@ -357,10 +387,7 @@ namespace CuaLink.Shared
                     if (sessionCts != null) { try { sessionCts.Cancel(); } catch { } }
                     TunnelProtocol.CloseQuietly(client);
                 }
-                if (pendingAuthHeld)
-                {
-                    Interlocked.Decrement(ref _pendingAuthCount);
-                }
+                releasePendingAuthOnce();
                 if (sessionCts != null) { try { sessionCts.Dispose(); } catch { } }
             }
         }
@@ -385,9 +412,44 @@ namespace CuaLink.Shared
             }
         }
 
+        private bool TryAcquirePendingAuthSlot(IPAddress remoteIp)
+        {
+            lock (_pendingAuthLock)
+            {
+                if (_pendingAuthCount >= TunnelProtocol.MaxPendingAuthConnections)
+                    return false;
+                if (remoteIp != null)
+                {
+                    _pendingAuthByIp.TryGetValue(remoteIp, out int perIp);
+                    if (perIp >= TunnelProtocol.MaxPendingAuthConnectionsPerIp)
+                        return false;
+                    _pendingAuthByIp[remoteIp] = perIp + 1;
+                }
+                _pendingAuthCount++;
+                return true;
+            }
+        }
+
+        private void ReleasePendingAuthSlot(IPAddress remoteIp)
+        {
+            lock (_pendingAuthLock)
+            {
+                if (_pendingAuthCount > 0)
+                    _pendingAuthCount--;
+                if (remoteIp != null && _pendingAuthByIp.TryGetValue(remoteIp, out int perIp))
+                {
+                    if (perIp <= 1)
+                        _pendingAuthByIp.Remove(remoteIp);
+                    else
+                        _pendingAuthByIp[remoteIp] = perIp - 1;
+                }
+            }
+        }
+
         private async Task RunBootstrapAsync(BootstrapService bootstrap, TcpClient client, System.IO.Stream stream, bool isTls, string remoteEp, IPAddress remoteIp, CancellationToken ct)
         {
-            if (!await bootstrap.TryEnterConnectionAsync(ct).ConfigureAwait(false))
+            var ipKey = remoteIp?.ToString() ?? remoteEp;
+            if (!await bootstrap.TryEnterConnectionAsync(ipKey, ct).ConfigureAwait(false))
             {
                 _log("[WARN] Rejected bootstrap connection (too many bootstrap connections): " + remoteEp);
                 try { stream.Dispose(); } catch { }
@@ -398,11 +460,11 @@ namespace CuaLink.Shared
             Action releaseSlotOnce = () =>
             {
                 if (Interlocked.Exchange(ref slotReleased, 1) == 0)
-                    bootstrap.ExitConnection();
+                    bootstrap.ExitConnection(ipKey);
             };
             try
             {
-                await bootstrap.HandleConnectionAsync(client, stream, isTls, remoteIp?.ToString() ?? remoteEp, ct, releaseSlotOnce).ConfigureAwait(false);
+                await bootstrap.HandleConnectionAsync(client, stream, isTls, ipKey, ct, releaseSlotOnce).ConfigureAwait(false);
             }
             finally
             {
@@ -646,7 +708,7 @@ namespace CuaLink.Shared
                 return;
             }
 
-            if (!session.TryRegisterStream(streamId, localClient, out BoundedStreamWriter writer, onTunnelData: onTunnelData))
+            if (!session.TryRegisterStream(streamId, localClient, out BoundedStreamWriter writer, onTunnelData: onTunnelData, trackRelayLifetime: true))
             {
                 bool aborted = session.Token.IsCancellationRequested;
                 _debug.Emit("[stream#" + streamId.ToString(CultureInfo.InvariantCulture) + "] REJECTED reason=" + (aborted ? "session_aborted" : "max_streams"));
@@ -694,8 +756,14 @@ namespace CuaLink.Shared
             return combined;
         }
 
-        private static async Task WriteHttp503AndCloseAsync(TcpClient localClient, byte[] responseBytes, CancellationToken ct)
+        private async Task WriteHttp503AndCloseAsync(TcpClient localClient, byte[] responseBytes, CancellationToken ct)
         {
+            if (!_http503RejectSlots.Wait(0))
+            {
+                TunnelProtocol.CloseQuietly(localClient);
+                return;
+            }
+
             const int maxDrainBytes = 64 * 1024;
             try
             {
@@ -730,6 +798,7 @@ namespace CuaLink.Shared
             finally
             {
                 TunnelProtocol.CloseGracefully(localClient);
+                _http503RejectSlots.Release();
             }
         }
 

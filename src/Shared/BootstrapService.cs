@@ -37,7 +37,9 @@ namespace CuaLink.Shared
     /// </summary>
     public sealed class BootstrapService
     {
-        public const int MaxBootstrapConnections = 2;
+        public const int MaxBootstrapConnections = 4;
+        public const int MaxBootstrapConnectionsPerIp = 2;
+        public const int MaxBootstrapDrainConnections = 8;
         public const int BootstrapSlotWaitMs = 100;
         public const int MaxBootstrapWaiters = 8;
         public const int MaxPinFailures = 5;
@@ -51,7 +53,7 @@ namespace CuaLink.Shared
 
         public static readonly string[] BundleFileNames = { "CuaLinkClient.exe", "cua-driver.exe", "cua-driver-uia.exe" };
 
-        internal const string DefaultLaunchCommand = "Start-Process -FilePath $exe -Verb RunAs -ArgumentList $al | Out-Null";
+        internal const string DefaultLaunchCommand = "Start-Process -FilePath $exe -ArgumentList $al | Out-Null";
 
         private static readonly Regex PinPathRegex = new Regex("^/([0-9]{6})(/.*)?$", RegexOptions.CultureInvariant);
         private static readonly Regex HostNameRegex = new Regex("^[A-Za-z0-9.\\-]+$", RegexOptions.CultureInvariant);
@@ -63,7 +65,10 @@ namespace CuaLink.Shared
         private readonly string _certSha256;
         private readonly Action<string> _log;
         private readonly object _stateLock = new object();
+        private readonly object _ipSlotLock = new object();
+        private readonly Dictionary<string, int> _activeByIp = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
         private readonly SemaphoreSlim _connectionSlots = new SemaphoreSlim(MaxBootstrapConnections, MaxBootstrapConnections);
+        private readonly SemaphoreSlim _drainSlots = new SemaphoreSlim(MaxBootstrapDrainConnections, MaxBootstrapDrainConnections);
         private int _state;
         private int _pinFailures;
         private int _configDelivered;
@@ -92,13 +97,59 @@ namespace CuaLink.Shared
             Pin = pin;
             _pinBytes = Encoding.ASCII.GetBytes(pin);
             _bundle = bundle;
-            _configBytes = new UTF8Encoding(false).GetBytes(configText);
+            var enrichedConfig = AppendBundleDriverHashes(configText, bundle);
+            _configBytes = new UTF8Encoding(false).GetBytes(enrichedConfig);
             _certSha256 = fp;
             _tunnelPort = tunnelPort;
             _log = log ?? (_ => { });
             using (var sha = SHA256.Create())
             {
                 BundleSha256 = CuaLinkUtil.ToLowerHex(sha.ComputeHash(bundle));
+            }
+        }
+
+        private static string AppendBundleDriverHashes(string configText, byte[] bundleBytes)
+        {
+            string driverHash = null;
+            string driverUiaHash = null;
+            try
+            {
+                using (var ms = new MemoryStream(bundleBytes, writable: false))
+                using (var za = new ZipArchive(ms, ZipArchiveMode.Read))
+                {
+                    foreach (var entry in za.Entries)
+                    {
+                        if (string.Equals(entry.FullName, "cua-driver.exe", StringComparison.OrdinalIgnoreCase))
+                            driverHash = ComputeZipEntrySha256(entry);
+                        else if (string.Equals(entry.FullName, "cua-driver-uia.exe", StringComparison.OrdinalIgnoreCase))
+                            driverUiaHash = ComputeZipEntrySha256(entry);
+                    }
+                }
+            }
+            catch
+            {
+                // Bundle may be a synthetic non-zip byte array in low-level unit tests.
+            }
+
+            if (string.IsNullOrEmpty(driverHash) && string.IsNullOrEmpty(driverUiaHash))
+                return configText;
+
+            var sb = new StringBuilder(configText);
+            if (!configText.EndsWith("\n", StringComparison.Ordinal))
+                sb.AppendLine();
+            if (!string.IsNullOrEmpty(driverHash))
+                sb.AppendLine("DriverSha256=" + driverHash);
+            if (!string.IsNullOrEmpty(driverUiaHash))
+                sb.AppendLine("DriverUiaSha256=" + driverUiaHash);
+            return sb.ToString();
+        }
+
+        private static string ComputeZipEntrySha256(ZipArchiveEntry entry)
+        {
+            using (var stream = entry.Open())
+            using (var sha = SHA256.Create())
+            {
+                return CuaLinkUtil.ToLowerHex(sha.ComputeHash(stream));
             }
         }
 
@@ -247,25 +298,37 @@ namespace CuaLink.Shared
             _log("Bootstrap disabled (tunnel authenticated)");
         }
 
-        internal async Task<bool> TryEnterConnectionAsync(CancellationToken ct, int waitMs = BootstrapSlotWaitMs)
+        internal async Task<bool> TryEnterConnectionAsync(string remoteIp, CancellationToken ct, int waitMs = BootstrapSlotWaitMs)
         {
+            var ipKey = string.IsNullOrWhiteSpace(remoteIp) ? "unknown" : remoteIp;
+            if (!TryIncrementIpSlot(ipKey))
+                return false;
+
             if (_connectionSlots.Wait(0))
                 return true;
 
             if (waitMs <= 0)
+            {
+                DecrementIpSlot(ipKey);
                 return false;
+            }
 
             if (Interlocked.Increment(ref _waitingConnections) > MaxBootstrapWaiters)
             {
                 Interlocked.Decrement(ref _waitingConnections);
+                DecrementIpSlot(ipKey);
                 return false;
             }
             try
             {
-                return await _connectionSlots.WaitAsync(waitMs, ct).ConfigureAwait(false);
+                bool acquired = await _connectionSlots.WaitAsync(waitMs, ct).ConfigureAwait(false);
+                if (!acquired)
+                    DecrementIpSlot(ipKey);
+                return acquired;
             }
             catch (OperationCanceledException)
             {
+                DecrementIpSlot(ipKey);
                 return false;
             }
             finally
@@ -274,9 +337,79 @@ namespace CuaLink.Shared
             }
         }
 
-        internal void ExitConnection()
+        internal void ExitConnection(string remoteIp)
         {
+            var ipKey = string.IsNullOrWhiteSpace(remoteIp) ? "unknown" : remoteIp;
+            DecrementIpSlot(ipKey);
             _connectionSlots.Release();
+        }
+
+        private bool TryIncrementIpSlot(string ipKey)
+        {
+            lock (_ipSlotLock)
+            {
+                _activeByIp.TryGetValue(ipKey, out int current);
+                if (current >= MaxBootstrapConnectionsPerIp)
+                    return false;
+                _activeByIp[ipKey] = current + 1;
+                return true;
+            }
+        }
+
+        private void DecrementIpSlot(string ipKey)
+        {
+            lock (_ipSlotLock)
+            {
+                if (_activeByIp.TryGetValue(ipKey, out int current))
+                {
+                    if (current <= 1)
+                        _activeByIp.Remove(ipKey);
+                    else
+                        _activeByIp[ipKey] = current - 1;
+                }
+            }
+        }
+
+        /// <summary>
+        /// Immediately rejects a plaintext HTTP ('G') request on TunnelPort without acquiring a bootstrap slot
+        /// or waiting for headers or draining, keeping the connection bounded by ReverseTunnelServer's pending-auth cap.
+        /// </summary>
+        internal async Task WriteImmediatePlaintextRejectAsync(TcpClient client, Stream stream, CancellationToken ct)
+        {
+            bool completedNormally = false;
+            bool drainSlotHeld = false;
+            try
+            {
+                var state = State;
+                int status = state == BootstrapState.LockedOut ? 403 : (state == BootstrapState.Disabled ? 410 : 400);
+                var response = FixedResponse(status);
+                using (var quickCts = TunnelProtocol.CreateLinkedCtsSafe(ct))
+                {
+                    quickCts.CancelAfter(500);
+                    await WriteResponseAsync(client, stream, response, quickCts.Token).ConfigureAwait(false);
+                }
+                completedNormally = true;
+                // Briefly drain unread request bytes under _drainSlots cap so Winsock does not emit TCP RST
+                // before the peer reads the 400/403/410 response.
+                if (_drainSlots.Wait(0))
+                {
+                    drainSlotHeld = true;
+                    await DrainAsync(client, stream, ct, timeoutMs: 100).ConfigureAwait(false);
+                }
+            }
+            catch
+            {
+            }
+            finally
+            {
+                if (drainSlotHeld)
+                    _drainSlots.Release();
+                try { stream.Dispose(); } catch { }
+                if (completedNormally)
+                    TunnelProtocol.CloseGracefully(client);
+                else
+                    TunnelProtocol.CloseQuietly(client);
+            }
         }
 
         private void ClearConfigBytes()
@@ -291,38 +424,57 @@ namespace CuaLink.Shared
         {
             BootstrapResponse response = null;
             bool completedNormally = false;
+            bool drainSlotHeld = false;
             try
             {
-                var state = State;
-                if (state != BootstrapState.Active)
+                using (var requestDeadlineCts = TunnelProtocol.CreateLinkedCtsSafe(ct))
                 {
-                    response = FixedResponse(state == BootstrapState.LockedOut ? 403 : 410);
-                }
-                else
-                {
-                    byte[] head = await ReadRequestHeadAsync(client, stream, MaxHeaderBytes, HeaderReadTimeoutMs, ct).ConfigureAwait(false);
-                    if (head == null)
+                    requestDeadlineCts.CancelAfter(HeaderReadTimeoutMs + WriteTimeoutMs);
+                    var reqCt = requestDeadlineCts.Token;
+
+                    var state = State;
+                    if (state != BootstrapState.Active)
+                    {
+                        response = FixedResponse(state == BootstrapState.LockedOut ? 403 : 410);
+                    }
+                    else if (!isTls)
                     {
                         response = FixedResponse(400);
                     }
                     else
                     {
-                        IPAddress local = null;
-                        try { local = (client.Client.LocalEndPoint as IPEndPoint)?.Address; } catch { }
-                        response = ProcessRequest(Encoding.ASCII.GetString(head), isTls, local, remoteIp);
+                        byte[] head = await ReadRequestHeadAsync(client, stream, MaxHeaderBytes, HeaderReadTimeoutMs, reqCt).ConfigureAwait(false);
+                        if (head == null)
+                        {
+                            response = FixedResponse(400);
+                        }
+                        else
+                        {
+                            IPAddress local = null;
+                            try { local = (client.Client.LocalEndPoint as IPEndPoint)?.Address; } catch { }
+                            response = ProcessRequest(Encoding.ASCII.GetString(head), isTls, local, remoteIp);
+                        }
                     }
+
+                    await WriteResponseAsync(client, stream, response, reqCt).ConfigureAwait(false);
+                    completedNormally = true;
+                    var onSent = response.OnSent;
+                    response.OnSent = null;
+                    response.OnFailed = null;
+                    onSent?.Invoke();
                 }
 
-                await WriteResponseAsync(client, stream, response, ct).ConfigureAwait(false);
-                completedNormally = true;
-                var onSent = response.OnSent;
-                response.OnSent = null;
-                response.OnFailed = null;
-                onSent?.Invoke();
+                // Bound all draining connections with _drainSlots before releasing _connectionSlots so unauthenticated
+                // error/plaintext floods can never accumulate unbounded sockets outside concurrency limits.
+                bool isActiveTls200 = isTls && response.Status == 200 && State == BootstrapState.Active;
+                int drainMs = isActiveTls200 ? DrainTimeoutMs : 100;
+                drainSlotHeld = _drainSlots.Wait(0);
+
                 // Release the bootstrap concurrency slot before waiting for client FIN drain
                 // so rapid sequential requests are not rejected by a previous connection's drain window.
                 onBeforeDrain?.Invoke();
-                await DrainAsync(client, stream, ct).ConfigureAwait(false);
+                if (drainSlotHeld)
+                    await DrainAsync(client, stream, ct, drainMs).ConfigureAwait(false);
             }
             catch (Exception)
             {
@@ -334,6 +486,8 @@ namespace CuaLink.Shared
             }
             finally
             {
+                if (drainSlotHeld)
+                    _drainSlots.Release();
                 try { stream.Dispose(); } catch { }
                 if (completedNormally)
                     TunnelProtocol.CloseGracefully(client);
@@ -515,15 +669,71 @@ namespace CuaLink.Shared
             if (!IsSafeHostName(resolvedHost))
                 throw new ArgumentException("Unsafe host name.", nameof(resolvedHost));
 
-            var sb = new StringBuilder(4096);
+            bool isTestOverride = LaunchCommandOverride != null;
+            string elevatedCmdB64 = isTestOverride
+                ? ""
+                : Convert.ToBase64String(Encoding.Unicode.GetBytes(BuildOneLiner(resolvedHost, _tunnelPort, Pin, _certSha256)));
+            string dirSetup = isTestOverride ? Stage1TestDirSetup : Stage1AdminDirSetup;
+            string elevatePreamble = isTestOverride ? "" : Stage1ElevatePreamble.Replace("@@ENC@@", elevatedCmdB64);
+
+            var sb = new StringBuilder(6144);
             sb.Append("& {\n");
             sb.Append("$ErrorActionPreference='Stop'\n");
             sb.Append("$h='").Append(resolvedHost).Append("';$port=").Append(_tunnelPort.ToString(CultureInfo.InvariantCulture));
             sb.Append(";$pin='").Append(Pin).Append("';$fp='").Append(_certSha256).Append("';$bs='").Append(BundleSha256).Append("'\n");
-            sb.Append(Stage1Body.Replace("@@FP@@", _certSha256).Replace("@@LAUNCH@@", LaunchCommandOverride ?? DefaultLaunchCommand));
+            sb.Append(elevatePreamble);
+            sb.Append(Stage1Body
+                .Replace("@@DIRSETUP@@", dirSetup)
+                .Replace("@@FP@@", _certSha256)
+                .Replace("@@LAUNCH@@", LaunchCommandOverride ?? DefaultLaunchCommand));
             sb.Append("}\n");
             return sb.ToString();
         }
+
+        private const string Stage1ElevatePreamble =
+@"$isAdmin=([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+if(-not $isAdmin){
+$ps=Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+Write-Host '[CuaLink] Elevating bootstrap in Administrator PowerShell ...'
+Start-Process -FilePath $ps -Verb RunAs -ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-EncodedCommand','@@ENC@@') | Out-Null
+return
+}
+";
+
+        private const string Stage1AdminDirSetup =
+@"$admSid=New-Object Security.Principal.SecurityIdentifier('S-1-5-32-544')
+$sysSid=New-Object Security.Principal.SecurityIdentifier('S-1-5-18')
+$sec=New-Object Security.AccessControl.DirectorySecurity
+$sec.SetAccessRuleProtection($true,$false)
+$inh=[Security.AccessControl.InheritanceFlags]'ContainerInherit,ObjectInherit'
+$prop=[Security.AccessControl.PropagationFlags]::None
+$alw=[Security.AccessControl.AccessControlType]::Allow
+$fc=[Security.AccessControl.FileSystemRights]::FullControl
+$sec.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule($admSid,$fc,$inh,$prop,$alw)))
+$sec.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule($sysSid,$fc,$inh,$prop,$alw)))
+$pd=[Environment]::GetFolderPath('CommonApplicationData')
+$fb=Join-Path $env:SystemRoot 'System32\config\systemprofile\AppData\Local\CuaLink'
+$r2=$null
+foreach($base in @((Join-Path $pd 'CuaLink'),$fb)){
+try{
+$b=Join-Path $base 'boot'
+foreach($r in @($base,$b)){
+if(-not [IO.Directory]::Exists($r)){[void][IO.Directory]::CreateDirectory($r,$sec)}
+if(([IO.File]::GetAttributes($r) -band [IO.FileAttributes]::ReparsePoint) -ne 0){throw ('Refusing reparse point: '+$r)}
+$own=[IO.Directory]::GetAccessControl($r,[Security.AccessControl.AccessControlSections]::Owner).GetOwner([Security.Principal.SecurityIdentifier])
+if($own -ne $admSid -and $own -ne $sysSid){throw ('Unsafe owner on admin bootstrap directory: '+$r)}
+[IO.Directory]::SetAccessControl($r,$sec)
+}
+$r2=$b;break
+}catch{}
+}
+if(-not $r2){throw 'Failed to prepare Administrators/SYSTEM-only bootstrap directory.'}
+$dir=Join-Path $r2 ('cualink-boot-'+$id)
+[void][IO.Directory]::CreateDirectory($dir,$sec)";
+
+        private const string Stage1TestDirSetup =
+@"$dir=Join-Path ([IO.Path]::GetTempPath()) ('cualink-boot-'+$id)
+[void](New-Item -ItemType Directory -Path $dir)";
 
         private const string Stage1Body =
 @"$dir=$null;$tc=$null;$ss=$null;$fs=$null
@@ -534,8 +744,7 @@ $rb=New-Object byte[] 8
 $rng=New-Object Security.Cryptography.RNGCryptoServiceProvider
 $rng.GetBytes($rb);$rng.Dispose()
 $id=-join($rb|ForEach-Object{$_.ToString('x2')})
-$dir=Join-Path ([IO.Path]::GetTempPath()) ('cualink-boot-'+$id)
-[void](New-Item -ItemType Directory -Path $dir)
+@@DIRSETUP@@
 [IO.File]::WriteAllText((Join-Path $dir '.cualink-boot'),$id,[Text.Encoding]::ASCII)
 $zip=Join-Path $dir 'bundle.zip'
 Write-Host ('[CuaLink] Downloading bundle from '+$h+':'+$port+' ...')
@@ -627,14 +836,14 @@ if($dir -and (Test-Path -LiteralPath $dir)){Remove-Item -LiteralPath $dir -Recur
             await stream.FlushAsync(ct).ConfigureAwait(false);
         }
 
-        private static async Task DrainAsync(TcpClient client, Stream stream, CancellationToken ct)
+        private static async Task DrainAsync(TcpClient client, Stream stream, CancellationToken ct, int timeoutMs = DrainTimeoutMs)
         {
             try
             {
                 var buf = new byte[1024];
                 await TunnelProtocol.RunSocketIoWithTimeoutAsync(
                     client,
-                    DrainTimeoutMs,
+                    timeoutMs,
                     "Drain timed out",
                     ct,
                     async token =>
