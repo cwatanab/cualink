@@ -46,6 +46,7 @@ namespace CuaLink.Tests
             yield return TestCase.Sync("Security_AdminOnlyAclCheck_RejectsUserWritableTemp", Security_AdminOnlyAclCheck_RejectsUserWritableTemp);
             yield return TestCase.Sync("Security_McpConfigJson_TightensAclOnUnchanged", Security_McpConfigJson_TightensAclOnUnchanged);
             yield return TestCase.Sync("Security_SafeFileOps_GenericInheritOnlyAce_AndDriverHashVerification", Security_SafeFileOps_GenericInheritOnlyAce_AndDriverHashVerification);
+            yield return TestCase.Sync("Security_DriverHashFailClosed_AndWriteAllBytesAtomicRejectsReparse", Security_DriverHashFailClosed_AndWriteAllBytesAtomicRejectsReparse);
         }
 
         private static void Config_Defaults_AreValid()
@@ -707,6 +708,80 @@ namespace CuaLink.Tests
                 var fallbackRoot = SafeFileOps.GetAdminFallbackDataRoot();
                 TestUtil.Assert(fallbackRoot.IndexOf(@"System32\config\systemprofile\AppData\Local\CuaLink", StringComparison.OrdinalIgnoreCase) >= 0,
                     "Fallback admin root must reside under systemprofile AppData\\Local\\CuaLink: " + fallbackRoot);
+            }
+            finally
+            {
+                CuaLinkUtil.DeleteDirectoryForcefully(dir);
+            }
+        }
+
+        private static void Security_DriverHashFailClosed_AndWriteAllBytesAtomicRejectsReparse()
+        {
+            var dir = TestUtil.CreateTempDir();
+            try
+            {
+                var drvPath = Path.Combine(dir, "cua-driver.exe");
+                var uiaPath = Path.Combine(dir, "cua-driver-uia.exe");
+                File.WriteAllBytes(drvPath, Encoding.ASCII.GetBytes("drv-content"));
+                File.WriteAllBytes(uiaPath, Encoding.ASCII.GetBytes("uia-content"));
+
+                // Ephemeral fail-closed: missing ExpectedDriverSha256 must fail.
+                var emptyCfg = new CuaLinkConfig();
+                TestUtil.AssertThrows<InvalidOperationException>(
+                    () => SafeFileOps.VerifyDriverHashes(dir, drvPath, emptyCfg, requireHashes: true),
+                    "Missing DriverSha256 must fail closed when requireHashes is true");
+
+                // Ephemeral fail-closed: cua-driver-uia.exe present without ExpectedDriverUiaSha256 must fail.
+                var partialCfg = new CuaLinkConfig { ExpectedDriverSha256 = SafeFileOps.ComputeFileSha256Hex(drvPath) };
+                TestUtil.AssertThrows<InvalidOperationException>(
+                    () => SafeFileOps.VerifyDriverHashes(dir, drvPath, partialCfg, requireHashes: true),
+                    "Missing DriverUiaSha256 when cua-driver-uia.exe exists must fail closed");
+
+                // Non-ephemeral optional verification passes when hashes are absent.
+                SafeFileOps.VerifyDriverHashes(dir, drvPath, emptyCfg, requireHashes: false);
+
+                // IsFileAndAncestorsAdminOnlyAccessible must fail closed on user-owned temp files (SEC-01).
+                TestUtil.Assert(!SafeFileOps.IsFileAndAncestorsAdminOnlyAccessible(drvPath, out string fileAclReason) && !string.IsNullOrEmpty(fileAclReason),
+                    "User-owned file in %TEMP% must fail admin-only file verification");
+
+                // StageDriverBinariesToAdminDir must fail closed on a non-admin runtime directory (SEC-02).
+                TestUtil.AssertThrows<UnauthorizedAccessException>(
+                    () => SafeFileOps.StageDriverBinariesToAdminDir(dir, dir, emptyCfg, requireHashes: true, out _),
+                    "StageDriverBinariesToAdminDir must refuse non-admin-only runtime directory");
+
+                // WriteAllBytesAtomic(restrictOwnerOnly: true) must tighten pre-existing loose ACLs (SEC-06).
+                var secretFile = Path.Combine(dir, "preexisting.ini");
+                File.WriteAllText(secretFile, "old", Encoding.UTF8);
+                var looseAcl = File.GetAccessControl(secretFile);
+                looseAcl.AddAccessRule(new FileSystemAccessRule(
+                    new SecurityIdentifier(WellKnownSidType.BuiltinUsersSid, null),
+                    FileSystemRights.Read,
+                    AccessControlType.Allow));
+                File.SetAccessControl(secretFile, looseAcl);
+                TestUtil.Assert(SafeFileOps.CheckConfigFilePermissions(secretFile, out bool looseBefore, out _, out _) && looseBefore,
+                    "Precondition: loose ACL detected before replace");
+                CuaLinkUtil.WriteAllTextAtomic(secretFile, "new-secret", restrictOwnerOnly: true);
+                TestUtil.Assert(SafeFileOps.CheckConfigFilePermissions(secretFile, out bool looseAfter, out bool writeAfter, out _) && !looseAfter && !writeAfter,
+                    "WriteAllTextAtomic(restrictOwnerOnly: true) must eliminate loose ACLs on existing file");
+
+                // WriteAllBytesAtomic must refuse a junction (reparse point) parent directory.
+                var targetDir = Path.Combine(dir, "target");
+                Directory.CreateDirectory(targetDir);
+                var junctionDir = Path.Combine(dir, "linkdir");
+                var mk = Process.Start(new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "cmd.exe"),
+                    "/d /c mklink /J \"" + junctionDir + "\" \"" + targetDir + "\"")
+                {
+                    UseShellExecute = false,
+                    CreateNoWindow = true
+                });
+                mk.WaitForExit(5000);
+                if (mk.ExitCode == 0 && Directory.Exists(junctionDir))
+                {
+                    TestUtil.AssertThrows<IOException>(
+                        () => CuaLinkUtil.WriteAllBytesAtomic(Path.Combine(junctionDir, "secret.ini"), Encoding.UTF8.GetBytes("x")),
+                        "WriteAllBytesAtomic must reject writing into a reparse point directory");
+                    TestUtil.Assert(!File.Exists(Path.Combine(targetDir, "secret.ini")), "Target directory must remain untouched");
+                }
             }
             finally
             {

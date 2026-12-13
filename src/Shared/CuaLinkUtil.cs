@@ -150,8 +150,20 @@ namespace CuaLink.Shared
 
             var payload = bytes ?? Array.Empty<byte>();
             var dir = Path.GetDirectoryName(path);
-            if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir))
-                Directory.CreateDirectory(dir);
+            if (!string.IsNullOrEmpty(dir))
+            {
+                if (Directory.Exists(dir))
+                {
+                    if (SafeFileOps.IsReparsePoint(dir))
+                        throw new IOException("Refusing atomic write into a reparse point directory: " + dir);
+                }
+                else
+                {
+                    Directory.CreateDirectory(dir);
+                }
+            }
+            if (File.Exists(path) && SafeFileOps.IsReparsePoint(path))
+                throw new IOException("Refusing atomic write to a reparse point file: " + path);
 
             var tempPath = path + "." + GenerateRandomHex(6) + ".tmp";
             bool tempAclAppliedAtCreate = false;
@@ -175,6 +187,13 @@ namespace CuaLink.Shared
                 bool replaced = false;
                 if (File.Exists(path))
                 {
+                    if (restrictOwnerOnly)
+                    {
+                        // Tighten destination DACL BEFORE File.Replace because File.Replace preserves the
+                        // destination file's DACL; otherwise secrets could briefly inherit a loose DACL.
+                        if (!RestrictOwnerOnlyAcl(path, isDirectory: false, out string preErr))
+                            onAclWarning?.Invoke("Could not restrict ACL before replacing " + path + ": " + preErr);
+                    }
                     try
                     {
                         File.Replace(tempPath, path, null, ignoreMetadataErrors: true);
@@ -194,6 +213,11 @@ namespace CuaLink.Shared
                     }
                     catch (IOException) when (File.Exists(path))
                     {
+                        if (restrictOwnerOnly)
+                        {
+                            if (!RestrictOwnerOnlyAcl(path, isDirectory: false, out string preErr))
+                                onAclWarning?.Invoke("Could not restrict ACL before replacing " + path + ": " + preErr);
+                        }
                         File.Replace(tempPath, path, null, ignoreMetadataErrors: true);
                         replaced = true;
                     }

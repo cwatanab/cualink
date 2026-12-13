@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.IO.Compression;
@@ -42,7 +43,12 @@ namespace CuaLink.Shared
         public const int MaxBootstrapDrainConnections = 8;
         public const int BootstrapSlotWaitMs = 100;
         public const int MaxBootstrapWaiters = 8;
+        public const int PinHexLength = 32;
         public const int MaxPinFailures = 5;
+        public const int DefaultPinBackoffBaseMs = 2000;
+        public const int DefaultPinBackoffMaxMs = 60000;
+        private const long PinFailureResetWindowMs = 5 * 60 * 1000;
+        private const int MaxTrackedPinFailureIps = 1024;
         public const int PeekTimeoutMs = 5000;
         public const int HeaderReadTimeoutMs = 5000;
         public const int MaxHeaderBytes = 8192;
@@ -55,8 +61,15 @@ namespace CuaLink.Shared
 
         internal const string DefaultLaunchCommand = "Start-Process -FilePath $exe -ArgumentList $al | Out-Null";
 
-        private static readonly Regex PinPathRegex = new Regex("^/([0-9]{6})(/.*)?$", RegexOptions.CultureInvariant);
+        private static readonly Regex PinPathRegex = new Regex("^/([0-9A-Fa-f]{32})(/.*)?$", RegexOptions.CultureInvariant);
         private static readonly Regex HostNameRegex = new Regex("^[A-Za-z0-9.\\-]+$", RegexOptions.CultureInvariant);
+
+        private struct PinFailureRecord
+        {
+            public int Failures;
+            public long LastFailureMs;
+            public long BlockedUntilMs;
+        }
 
         private readonly byte[] _pinBytes;
         private readonly byte[] _bundle;
@@ -64,13 +77,16 @@ namespace CuaLink.Shared
         private readonly int _tunnelPort;
         private readonly string _certSha256;
         private readonly Action<string> _log;
+        private readonly int _pinBackoffBaseMs;
+        private readonly int _pinBackoffMaxMs;
         private readonly object _stateLock = new object();
         private readonly object _ipSlotLock = new object();
         private readonly Dictionary<string, int> _activeByIp = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, PinFailureRecord> _pinFailuresByIp = new Dictionary<string, PinFailureRecord>(StringComparer.OrdinalIgnoreCase);
+        private readonly Stopwatch _clock = Stopwatch.StartNew();
         private readonly SemaphoreSlim _connectionSlots = new SemaphoreSlim(MaxBootstrapConnections, MaxBootstrapConnections);
         private readonly SemaphoreSlim _drainSlots = new SemaphoreSlim(MaxBootstrapDrainConnections, MaxBootstrapDrainConnections);
         private int _state;
-        private int _pinFailures;
         private int _configDelivered;
         private int _waitingConnections;
 
@@ -85,23 +101,35 @@ namespace CuaLink.Shared
         /// <summary>Test hook: replaces the elevated launch line of the Stage 1 script.</summary>
         internal string LaunchCommandOverride { get; set; }
 
-        public BootstrapService(string pin, byte[] bundle, string configText, string certSha256, int tunnelPort, Action<string> log)
+        public BootstrapService(
+            string pin,
+            byte[] bundle,
+            string configText,
+            string certSha256,
+            int tunnelPort,
+            Action<string> log,
+            int pinBackoffBaseMs = DefaultPinBackoffBaseMs,
+            int pinBackoffMaxMs = DefaultPinBackoffMaxMs)
         {
-            if (!IsValidPin(pin)) throw new ArgumentException("PIN must be 6 digits.", nameof(pin));
+            if (!IsValidPin(pin)) throw new ArgumentException("Bootstrap token must be 32 hex characters.", nameof(pin));
             if (bundle == null || bundle.Length == 0) throw new ArgumentException("Bundle must not be empty.", nameof(bundle));
             if (string.IsNullOrEmpty(configText)) throw new ArgumentException("Config text must not be empty.", nameof(configText));
             var fp = TunnelTls.NormalizeFingerprint(certSha256);
             if (!TunnelTls.IsValidFingerprint(fp)) throw new ArgumentException("Invalid certificate fingerprint.", nameof(certSha256));
             if (!CuaLinkConfig.IsValidPort(tunnelPort)) throw new ArgumentOutOfRangeException(nameof(tunnelPort));
+            if (pinBackoffBaseMs <= 0) throw new ArgumentOutOfRangeException(nameof(pinBackoffBaseMs));
+            if (pinBackoffMaxMs < pinBackoffBaseMs) throw new ArgumentOutOfRangeException(nameof(pinBackoffMaxMs));
 
-            Pin = pin;
-            _pinBytes = Encoding.ASCII.GetBytes(pin);
+            Pin = NormalizePin(pin);
+            _pinBytes = Encoding.ASCII.GetBytes(Pin);
             _bundle = bundle;
             var enrichedConfig = AppendBundleDriverHashes(configText, bundle);
             _configBytes = new UTF8Encoding(false).GetBytes(enrichedConfig);
             _certSha256 = fp;
             _tunnelPort = tunnelPort;
             _log = log ?? (_ => { });
+            _pinBackoffBaseMs = pinBackoffBaseMs;
+            _pinBackoffMaxMs = pinBackoffMaxMs;
             using (var sha = SHA256.Create())
             {
                 BundleSha256 = CuaLinkUtil.ToLowerHex(sha.ComputeHash(bundle));
@@ -157,7 +185,15 @@ namespace CuaLink.Shared
         {
             if (effectiveConfig == null) throw new ArgumentNullException(nameof(effectiveConfig));
             var bundle = BuildBundle(bundleSourceDir);
-            return new BootstrapService(GeneratePin(), bundle, effectiveConfig.Serialize(), certSha256, effectiveConfig.TunnelPort, log);
+            var svc = new BootstrapService(GeneratePin(), bundle, effectiveConfig.Serialize(), certSha256, effectiveConfig.TunnelPort, log);
+            var cfgPreview = new UTF8Encoding(false).GetString(svc._configBytes);
+            if (!CuaLinkConfig.TryParseText(cfgPreview, out CuaLinkConfig parsed, out _) ||
+                !TunnelTls.IsValidFingerprint(parsed.ExpectedDriverSha256) ||
+                !TunnelTls.IsValidFingerprint(parsed.ExpectedDriverUiaSha256))
+            {
+                throw new InvalidOperationException("Failed to embed required driver SHA-256 hashes into bootstrap config.");
+            }
+            return svc;
         }
 
         public static List<string> FindMissingBundleFiles(string dir)
@@ -197,27 +233,22 @@ namespace CuaLink.Shared
 
         public static string GeneratePin()
         {
-            const uint range = 1000000;
-            uint limit = uint.MaxValue - (uint.MaxValue % range) - 1;
-            var buf = new byte[4];
-            using (var rng = RandomNumberGenerator.Create())
-            {
-                while (true)
-                {
-                    rng.GetBytes(buf);
-                    uint v = BitConverter.ToUInt32(buf, 0);
-                    if (v <= limit)
-                        return (v % range).ToString("D6", CultureInfo.InvariantCulture);
-                }
-            }
+            return CuaLinkUtil.GenerateRandomHex(16);
+        }
+
+        public static string NormalizePin(string pin)
+        {
+            return string.IsNullOrWhiteSpace(pin) ? "" : pin.Trim().ToLowerInvariant();
         }
 
         public static bool IsValidPin(string pin)
         {
-            if (pin == null || pin.Length != 6) return false;
+            if (pin == null || pin.Length != PinHexLength) return false;
             for (int i = 0; i < pin.Length; i++)
             {
-                if (pin[i] < '0' || pin[i] > '9') return false;
+                char c = pin[i];
+                bool isHex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+                if (!isHex) return false;
             }
             return true;
         }
@@ -234,7 +265,8 @@ namespace CuaLink.Shared
             if (!CuaLinkConfig.IsValidPort(port))
                 throw new ArgumentOutOfRangeException(nameof(port), "Port must be between 1 and 65535.");
             if (!IsValidPin(pin))
-                throw new ArgumentException("PIN must be 6 digits.", nameof(pin));
+                throw new ArgumentException("Bootstrap token must be 32 hex characters.", nameof(pin));
+            var normPin = NormalizePin(pin);
             var fp = TunnelTls.NormalizeFingerprint(certSha256);
             if (!TunnelTls.IsValidFingerprint(fp))
                 throw new ArgumentException("Invalid certificate fingerprint.", nameof(certSha256));
@@ -243,10 +275,10 @@ namespace CuaLink.Shared
                 ";$n=[string][char]13+[string][char]10;" +
                 "$t=New-Object Net.Sockets.TcpClient;$t.ReceiveTimeout=15000;$t.SendTimeout=15000;$s=$null;" +
                 "try{$t.Connect($h,$p);" +
-                "$c=[Net.Security.RemoteCertificateValidationCallback]{param($a,$b)if($null -eq $b){return $false};$d=[Security.Cryptography.SHA256]::Create();try{[BitConverter]::ToString($d.ComputeHash($b.GetRawCertData())).Replace('-','') -ieq '" + fp + "'}finally{$d.Dispose()}};" +
+                "$c=[Net.Security.RemoteCertificateValidationCallback]{param($a,$b)if($null -eq $b){return $false};$d=[Security.Cryptography.SHA256]::Create();$x2=$null;try{if(([BitConverter]::ToString($d.ComputeHash($b.GetRawCertData())).Replace('-','')) -ine '" + fp + "'){return $false};$x2=New-Object Security.Cryptography.X509Certificates.X509Certificate2($b);$u=[DateTime]::UtcNow;$u -ge $x2.NotBefore.ToUniversalTime() -and $u -le $x2.NotAfter.ToUniversalTime()}finally{if($x2){$x2.Dispose()};$d.Dispose()}};" +
                 "$s=New-Object Net.Security.SslStream($t.GetStream(),$false,$c);" +
                 "$s.AuthenticateAsClient($h,$null,[Security.Authentication.SslProtocols]::Tls12,$false);" +
-                "$q=[Text.Encoding]::ASCII.GetBytes('GET /" + pin + " HTTP/1.1'+$n+'Host: '+$h+':'+$p+$n+'Connection: close'+$n+$n);" +
+                "$q=[Text.Encoding]::ASCII.GetBytes('GET /" + normPin + " HTTP/1.1'+$n+'Host: '+$h+':'+$p+$n+'Connection: close'+$n+$n);" +
                 "$s.Write($q,0,$q.Length);$s.Flush();" +
                 "$r=New-Object IO.StreamReader($s,[Text.Encoding]::ASCII);" +
                 "$st=$r.ReadLine();if($st -notlike 'HTTP/1.1 200 *'){throw $st};" +
@@ -256,6 +288,43 @@ namespace CuaLink.Shared
                 "$x=-join $b}" +
                 "finally{if($s){$s.Dispose()};$t.Close()};" +
                 "iex $x}";
+        }
+
+        /// <summary>
+        /// Builds the elevated Stage 1 re-fetch body that reads the bootstrap token from an owner-only temp file ($pf),
+        /// scrubs and deletes the file immediately, and never embeds the token in the elevated PowerShell command line.
+        /// </summary>
+        internal static string BuildElevatedStage1Body(string host, int port, string certSha256)
+        {
+            if (!IsSafeHostName(host))
+                throw new ArgumentException("Unsafe host name.", nameof(host));
+            if (!CuaLinkConfig.IsValidPort(port))
+                throw new ArgumentOutOfRangeException(nameof(port), "Port must be between 1 and 65535.");
+            var fp = TunnelTls.NormalizeFingerprint(certSha256);
+            if (!TunnelTls.IsValidFingerprint(fp))
+                throw new ArgumentException("Invalid certificate fingerprint.", nameof(certSha256));
+
+            return "$h='" + host + "';$p=" + port.ToString(CultureInfo.InvariantCulture) +
+                ";$n=[string][char]13+[string][char]10;$pin=$null;$safePf=$false;" +
+                "try{if(([IO.File]::GetAttributes($pf) -band [IO.FileAttributes]::ReparsePoint) -ne 0){throw 'Unsafe token file'};" +
+                "$safePf=$true;$pin=([IO.File]::ReadAllText($pf,[Text.Encoding]::ASCII)).Trim()}finally{" +
+                "if($safePf -and (Test-Path -LiteralPath $pf) -and (([IO.File]::GetAttributes($pf) -band [IO.FileAttributes]::ReparsePoint) -eq 0)){try{[IO.File]::WriteAllBytes($pf,(New-Object byte[] 32))}catch{};Remove-Item -LiteralPath $pf -Force -ErrorAction SilentlyContinue}};" +
+                "if($pin -notmatch '^[0-9a-fA-F]{32}$'){throw 'Invalid bootstrap token'};" +
+                "$t=New-Object Net.Sockets.TcpClient;$t.ReceiveTimeout=15000;$t.SendTimeout=15000;$s=$null;" +
+                "try{$t.Connect($h,$p);" +
+                "$c=[Net.Security.RemoteCertificateValidationCallback]{param($a,$b)if($null -eq $b){return $false};$d=[Security.Cryptography.SHA256]::Create();$x2=$null;try{if(([BitConverter]::ToString($d.ComputeHash($b.GetRawCertData())).Replace('-','')) -ine '" + fp + "'){return $false};$x2=New-Object Security.Cryptography.X509Certificates.X509Certificate2($b);$u=[DateTime]::UtcNow;$u -ge $x2.NotBefore.ToUniversalTime() -and $u -le $x2.NotAfter.ToUniversalTime()}finally{if($x2){$x2.Dispose()};$d.Dispose()}};" +
+                "$s=New-Object Net.Security.SslStream($t.GetStream(),$false,$c);" +
+                "$s.AuthenticateAsClient($h,$null,[Security.Authentication.SslProtocols]::Tls12,$false);" +
+                "$q=[Text.Encoding]::ASCII.GetBytes('GET /'+$pin+' HTTP/1.1'+$n+'Host: '+$h+':'+$p+$n+'Connection: close'+$n+$n);" +
+                "$s.Write($q,0,$q.Length);$s.Flush();" +
+                "$r=New-Object IO.StreamReader($s,[Text.Encoding]::ASCII);" +
+                "$st=$r.ReadLine();if($st -notlike 'HTTP/1.1 200 *'){throw $st};" +
+                "$l=-1;while($k=$r.ReadLine()){if($k -match '^Content-Length:\\s*(\\d+)$'){$l=[int]$matches[1]}};" +
+                "if($l -lt 0){throw 'Missing Content-Length'};" +
+                "$b=New-Object char[] $l;$o=0;while($o -lt $l){$m=$r.Read($b,$o,$l-$o);if($m -le 0){throw 'EOF'};$o+=$m};" +
+                "$x=-join $b}" +
+                "finally{if($s){$s.Dispose()};$t.Close()};" +
+                "iex $x";
         }
 
         public static List<KeyValuePair<string, string>> GetLocalIPv4Addresses()
@@ -374,7 +443,7 @@ namespace CuaLink.Shared
         /// Immediately rejects a plaintext HTTP ('G') or post-disable/lockout request on TunnelPort without acquiring
         /// a bootstrap slot or reading headers, keeping the connection bounded by ReverseTunnelServer's pending-auth cap.
         /// </summary>
-        internal async Task WriteImmediateRejectAsync(TcpClient client, Stream stream, CancellationToken ct)
+        internal async Task WriteImmediateRejectAsync(TcpClient client, Stream stream, CancellationToken ct, Action onBeforeDrain = null)
         {
             bool completedNormally = false;
             try
@@ -394,7 +463,7 @@ namespace CuaLink.Shared
             }
             finally
             {
-                await DrainAndCloseAsync(client, stream, completedNormally, drainMs: 100, onBeforeDrain: null, ct).ConfigureAwait(false);
+                await DrainAndCloseAsync(client, stream, completedNormally, drainMs: 100, onBeforeDrain: onBeforeDrain, ct).ConfigureAwait(false);
             }
         }
 
@@ -509,6 +578,10 @@ namespace CuaLink.Shared
             if (!string.Equals(method, "GET", StringComparison.Ordinal))
                 return FixedResponse(405);
 
+            var ipKey = string.IsNullOrWhiteSpace(remoteIp) ? "unknown" : remoteIp;
+            if (IsIpPinBlocked(ipKey, out _))
+                return FixedResponse(403);
+
             int q = path.IndexOf('?');
             if (q >= 0) path = path.Substring(0, q);
 
@@ -516,12 +589,13 @@ namespace CuaLink.Shared
             if (!m.Success)
                 return FixedResponse(404);
 
-            var candidate = Encoding.ASCII.GetBytes(m.Groups[1].Value);
+            var candidate = Encoding.ASCII.GetBytes(m.Groups[1].Value.ToLowerInvariant());
             if (!TunnelProtocol.FixedTimeEquals(candidate, _pinBytes))
             {
-                RecordPinFailure(remoteIp);
+                RecordPinFailure(ipKey);
                 return FixedResponse(403);
             }
+            ClearPinFailures(ipKey);
 
             string sub = m.Groups[2].Success ? m.Groups[2].Value : "";
             if (sub.Length == 0 || sub == "/")
@@ -572,7 +646,7 @@ namespace CuaLink.Shared
                     OnFailed = () =>
                     {
                         Array.Clear(cfg, 0, cfg.Length);
-                        _log("[WARN] Bootstrap config delivery to " + (remoteIp ?? "unknown") + " failed; config will not be delivered again (restart CuaLinkHost to retry).");
+                        _log("[WARN] Bootstrap config delivery to " + (remoteIp ?? "unknown") + " failed; config will not be delivered again (restart CuaLinkHost to generate fresh ephemeral tokens, or run 'CuaLinkHost.exe init --regen-token' if using persistent tokens).");
                     }
                 };
             }
@@ -580,23 +654,105 @@ namespace CuaLink.Shared
             return FixedResponse(404);
         }
 
-        private void RecordPinFailure(string remoteIp)
+        internal bool IsIpPinBlocked(string ipKey, out long remainingMs)
         {
-            bool lockedNow = false;
-            int failures;
+            remainingMs = 0;
+            if (string.IsNullOrEmpty(ipKey)) return false;
+            long now = _clock.ElapsedMilliseconds;
             lock (_stateLock)
             {
-                failures = ++_pinFailures;
-                if (failures >= MaxPinFailures && _state == (int)BootstrapState.Active)
+                if (_pinFailuresByIp.TryGetValue(ipKey, out PinFailureRecord rec))
                 {
-                    Volatile.Write(ref _state, (int)BootstrapState.LockedOut);
-                    ClearConfigBytes();
-                    lockedNow = true;
+                    if (rec.BlockedUntilMs > now)
+                    {
+                        remainingMs = rec.BlockedUntilMs - now;
+                        return true;
+                    }
+                    if (now - rec.LastFailureMs >= PinFailureResetWindowMs)
+                        _pinFailuresByIp.Remove(ipKey);
                 }
             }
-            _log("[WARN] Bootstrap PIN mismatch from " + (remoteIp ?? "unknown") + " (" + failures.ToString(CultureInfo.InvariantCulture) + "/" + MaxPinFailures.ToString(CultureInfo.InvariantCulture) + ")");
-            if (lockedNow)
-                _log("[WARN] Bootstrap locked out (too many PIN failures)");
+            return false;
+        }
+
+        private void RecordPinFailure(string ipKey)
+        {
+            long now = _clock.ElapsedMilliseconds;
+            int failures = 0;
+            long backoffMs = 0;
+            lock (_stateLock)
+            {
+                if (_pinFailuresByIp.Count >= MaxTrackedPinFailureIps && !_pinFailuresByIp.ContainsKey(ipKey))
+                {
+                    var expired = new List<string>();
+                    foreach (var kv in _pinFailuresByIp)
+                    {
+                        if (kv.Value.BlockedUntilMs <= now && now - kv.Value.LastFailureMs >= PinFailureResetWindowMs)
+                            expired.Add(kv.Key);
+                    }
+                    for (int i = 0; i < expired.Count; i++)
+                        _pinFailuresByIp.Remove(expired[i]);
+
+                    if (_pinFailuresByIp.Count >= MaxTrackedPinFailureIps)
+                    {
+                        EvictOldestPinFailureEntry(now);
+                    }
+                }
+
+                _pinFailuresByIp.TryGetValue(ipKey, out PinFailureRecord rec);
+                if (rec.LastFailureMs > 0 && now - rec.LastFailureMs >= PinFailureResetWindowMs)
+                    rec.Failures = 0;
+
+                rec.Failures++;
+                rec.LastFailureMs = now;
+                failures = rec.Failures;
+                if (rec.Failures >= MaxPinFailures)
+                {
+                    int shift = Math.Min(rec.Failures - MaxPinFailures, 10);
+                    long delay = (long)_pinBackoffBaseMs << shift;
+                    if (delay > _pinBackoffMaxMs || delay <= 0)
+                        delay = _pinBackoffMaxMs;
+                    rec.BlockedUntilMs = now + delay;
+                    backoffMs = delay;
+                }
+                _pinFailuresByIp[ipKey] = rec;
+            }
+            _log("[WARN] Bootstrap token mismatch from " + ipKey + " (" + failures.ToString(CultureInfo.InvariantCulture) + "/" + MaxPinFailures.ToString(CultureInfo.InvariantCulture) + ")");
+            if (backoffMs > 0)
+                _log("[WARN] Bootstrap rate-limited for " + ipKey + " (" + backoffMs.ToString(CultureInfo.InvariantCulture) + "ms backoff)");
+        }
+
+        private void EvictOldestPinFailureEntry(long now)
+        {
+            string victimUnblocked = null;
+            long victimUnblockedTime = long.MaxValue;
+            string victimAny = null;
+            long victimAnyTime = long.MaxValue;
+            foreach (var kv in _pinFailuresByIp)
+            {
+                if (kv.Value.LastFailureMs < victimAnyTime)
+                {
+                    victimAnyTime = kv.Value.LastFailureMs;
+                    victimAny = kv.Key;
+                }
+                if (kv.Value.BlockedUntilMs <= now && kv.Value.LastFailureMs < victimUnblockedTime)
+                {
+                    victimUnblockedTime = kv.Value.LastFailureMs;
+                    victimUnblocked = kv.Key;
+                }
+            }
+            var victim = victimUnblocked ?? victimAny;
+            if (victim != null)
+                _pinFailuresByIp.Remove(victim);
+        }
+
+        private void ClearPinFailures(string ipKey)
+        {
+            if (string.IsNullOrEmpty(ipKey)) return;
+            lock (_stateLock)
+            {
+                _pinFailuresByIp.Remove(ipKey);
+            }
         }
 
         internal static string ResolveHost(string hostHeader, IPAddress localAddress)
@@ -671,11 +827,11 @@ namespace CuaLink.Shared
                 throw new ArgumentException("Unsafe host name.", nameof(resolvedHost));
 
             bool isTestOverride = LaunchCommandOverride != null;
-            string elevatedCmdB64 = isTestOverride
+            string elevatedBodyB64 = isTestOverride
                 ? ""
-                : Convert.ToBase64String(Encoding.Unicode.GetBytes(BuildOneLiner(resolvedHost, _tunnelPort, Pin, _certSha256)));
+                : Convert.ToBase64String(Encoding.UTF8.GetBytes(BuildElevatedStage1Body(resolvedHost, _tunnelPort, _certSha256)));
             string dirSetup = isTestOverride ? Stage1TestDirSetup : Stage1AdminDirSetup;
-            string elevatePreamble = isTestOverride ? "" : Stage1ElevatePreamble.Replace("@@ENC@@", elevatedCmdB64);
+            string elevatePreamble = isTestOverride ? "" : Stage1ElevatePreamble.Replace("@@ELVB64@@", elevatedBodyB64);
 
             var sb = new StringBuilder(6144);
             sb.Append("& {\n");
@@ -695,8 +851,27 @@ namespace CuaLink.Shared
 @"$isAdmin=([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 if(-not $isAdmin){
 $ps=Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+$erb=New-Object byte[] 8;$erng=New-Object Security.Cryptography.RNGCryptoServiceProvider;$erng.GetBytes($erb);$erng.Dispose()
+$pf=Join-Path ([IO.Path]::GetTempPath()) ('clpin-'+(-join($erb|ForEach-Object{$_.ToString('x2')}))+'.tmp')
+$fsec=New-Object Security.AccessControl.FileSecurity;$fsec.SetAccessRuleProtection($true,$false)
+$me=[Security.Principal.WindowsIdentity]::GetCurrent().User
+$adm=New-Object Security.Principal.SecurityIdentifier('S-1-5-32-544');$sys=New-Object Security.Principal.SecurityIdentifier('S-1-5-18')
+$fc=[Security.AccessControl.FileSystemRights]::FullControl;$alw=[Security.AccessControl.AccessControlType]::Allow
+foreach($sid in @($me,$adm,$sys)){if($null -ne $sid){$fsec.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule($sid,$fc,$alw)))}}
+$pfs=$null
+try{
+$pfs=[IO.File]::Create($pf,64,[IO.FileOptions]::WriteThrough,$fsec)
+$pb=[Text.Encoding]::ASCII.GetBytes($pin);$pfs.Write($pb,0,$pb.Length);$pfs.Flush();$pfs.Dispose();$pfs=$null
+$elv=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('@@ELVB64@@'))
+$ecmd='&{$pf='''+$pf.Replace('''','''''')+''';'+$elv+'}'
+$enc=[Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($ecmd))
 Write-Host '[CuaLink] Elevating bootstrap in Administrator PowerShell ...'
-Start-Process -FilePath $ps -Verb RunAs -ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-EncodedCommand','@@ENC@@') | Out-Null
+Start-Process -FilePath $ps -Verb RunAs -ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-EncodedCommand',$enc) | Out-Null
+}catch{
+if($pfs){try{$pfs.Dispose()}catch{}}
+if(Test-Path -LiteralPath $pf){try{[IO.File]::WriteAllBytes($pf,(New-Object byte[] 32))}catch{};Remove-Item -LiteralPath $pf -Force -ErrorAction SilentlyContinue}
+throw
+}
 return
 }
 ";
@@ -752,7 +927,7 @@ Write-Host ('[CuaLink] Downloading bundle from '+$h+':'+$port+' ...')
 $tc=New-Object Net.Sockets.TcpClient
 $tc.ReceiveTimeout=30000;$tc.SendTimeout=30000
 $tc.Connect($h,$port)
-$cb=[Net.Security.RemoteCertificateValidationCallback]{param($s,$c,$ch,$e) if($null -eq $c){return $false};$sh=[Security.Cryptography.SHA256]::Create();try{$x=-join($sh.ComputeHash($c.GetRawCertData())|ForEach-Object{$_.ToString('x2')})}finally{$sh.Dispose()};return ($x -eq '@@FP@@')}
+$cb=[Net.Security.RemoteCertificateValidationCallback]{param($s,$c,$ch,$e) if($null -eq $c){return $false};$sh=[Security.Cryptography.SHA256]::Create();$x2=$null;try{$x=-join($sh.ComputeHash($c.GetRawCertData())|ForEach-Object{$_.ToString('x2')});if($x -ne '@@FP@@'){return $false};$x2=New-Object Security.Cryptography.X509Certificates.X509Certificate2($c);$u=[DateTime]::UtcNow;return ($u -ge $x2.NotBefore.ToUniversalTime() -and $u -le $x2.NotAfter.ToUniversalTime())}finally{if($x2){$x2.Dispose()};$sh.Dispose()}}
 $ss=New-Object Net.Security.SslStream($tc.GetStream(),$false,$cb)
 $ss.AuthenticateAsClient($h,$null,[Security.Authentication.SslProtocols]::Tls12,$false)
 $req=[Text.Encoding]::ASCII.GetBytes('GET /'+$pin+'/bundle.zip HTTP/1.1'+$crlf+'Host: '+$h+':'+$port+$crlf+'Connection: close'+$crlf+$crlf)
@@ -779,8 +954,11 @@ $za=[IO.Compression.ZipFile]::OpenRead($zip)
 try{foreach($e in $za.Entries){if($allow -notcontains $e.FullName){throw ('Unexpected bundle entry: '+$e.FullName)}};foreach($e in $za.Entries){[IO.Compression.ZipFileExtensions]::ExtractToFile($e,(Join-Path $dir $e.FullName),$false)}}finally{$za.Dispose()}
 Remove-Item -LiteralPath $zip -Force
 $exe=Join-Path $dir 'CuaLinkClient.exe'
-$al=@('--ephemeral','--host',$h,'--tunnel-port',[string]$port,'--cert-sha256',$fp,'--bootstrap-pin',$pin)
+$al=@('--ephemeral','--host',$h,'--tunnel-port',[string]$port,'--cert-sha256',$fp)
+$env:CUALINK_BOOTSTRAP_PIN=$pin
+try{
 @@LAUNCH@@
+}finally{Remove-Item Env:CUALINK_BOOTSTRAP_PIN -ErrorAction SilentlyContinue}
 Write-Host '[CuaLink] CuaLinkClient started (elevated).'
 }catch{
 Write-Host ('[CuaLink] Error: '+$_.Exception.Message) -ForegroundColor Red
@@ -929,11 +1107,31 @@ if($dir -and (Test-Path -LiteralPath $dir)){Remove-Item -LiteralPath $dir -Recur
             public byte[] Body;
         }
 
+        private static bool IsSafeHttpPath(string path)
+        {
+            if (string.IsNullOrEmpty(path) || path[0] != '/')
+                return false;
+            for (int i = 0; i < path.Length; i++)
+            {
+                char c = path[i];
+                if (c <= 0x20 || c >= 0x7F)
+                    return false;
+            }
+            return true;
+        }
+
         /// <summary>
         /// GET over TLS 1.2 pinned to <paramref name="certSha256"/>. Used by the ephemeral client for /config.
         /// </summary>
         public static async Task<HttpResult> PinnedHttpsGetAsync(string host, int port, string certSha256, string path, int maxBodyBytes, int timeoutMs, CancellationToken ct)
         {
+            if (!IsSafeHostName(host))
+                throw new ArgumentException("Unsafe host name.", nameof(host));
+            if (!CuaLinkConfig.IsValidPort(port))
+                throw new ArgumentOutOfRangeException(nameof(port), "Port must be between 1 and 65535.");
+            if (!IsSafeHttpPath(path))
+                throw new ArgumentException("Unsafe HTTP request path.", nameof(path));
+
             using (var timeoutCts = TunnelProtocol.CreateLinkedCtsSafe(ct))
             {
                 timeoutCts.CancelAfter(timeoutMs);
@@ -960,6 +1158,13 @@ if($dir -and (Test-Path -LiteralPath $dir)){Remove-Item -LiteralPath $dir -Recur
 
         internal static Task<HttpResult> SendGetAsync(TcpClient client, Stream stream, string host, int port, string path, int maxBodyBytes, int timeoutMs, CancellationToken ct)
         {
+            if (!IsSafeHostName(host))
+                throw new ArgumentException("Unsafe host name.", nameof(host));
+            if (!CuaLinkConfig.IsValidPort(port))
+                throw new ArgumentOutOfRangeException(nameof(port), "Port must be between 1 and 65535.");
+            if (!IsSafeHttpPath(path))
+                throw new ArgumentException("Unsafe HTTP request path.", nameof(path));
+
             return TunnelProtocol.RunSocketIoWithTimeoutAsync(
                 client,
                 timeoutMs,
@@ -1022,7 +1227,7 @@ if($dir -and (Test-Path -LiteralPath $dir)){Remove-Item -LiteralPath $dir -Recur
             try
             {
                 if (result.Status == 410)
-                    throw new InvalidOperationException("Connection settings were already retrieved by another client. Possible interception: restart CuaLinkHost and retry on a trusted network.");
+                    throw new InvalidOperationException("Connection settings were already retrieved by another client. Possible interception: restart CuaLinkHost (ephemeral bootstrap tokens rotate automatically; if using persistent tokens, run 'CuaLinkHost.exe init --regen-token') and retry on a trusted network.");
                 if (result.Status == 403)
                     throw new InvalidOperationException("Bootstrap PIN rejected or locked out (403).");
                 if (result.Status != 200)

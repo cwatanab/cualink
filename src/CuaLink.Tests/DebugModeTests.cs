@@ -34,6 +34,7 @@ namespace CuaLink.Tests
             yield return TestCase.Sync("McpInspector_InvalidHeadersChunkCrLfAndSanitizeEdgeCases", McpInspector_InvalidHeadersChunkCrLfAndSanitizeEdgeCases);
             yield return TestCase.Sync("Security_McpInspector_RateLimitsPipelinedFlood", Security_McpInspector_RateLimitsPipelinedFlood);
             yield return TestCase.Async("Security_CliLogger_Debug_HandlesBrokenStdoutAndQueueOverflow", Security_CliLogger_Debug_HandlesBrokenStdoutAndQueueOverflow);
+            yield return TestCase.Sync("Security_McpInspector_RedactsPinOtpPasscode_WithoutFalsePositives", Security_McpInspector_RedactsPinOtpPasscode_WithoutFalsePositives);
         }
 
         private static void FeedInChunks(Action<byte[], int, int> feed, byte[] data, int chunkSize)
@@ -773,6 +774,31 @@ namespace CuaLink.Tests
             {
                 Console.SetOut(originalOut);
             }
+        }
+
+        private static void Security_McpInspector_RedactsPinOtpPasscode_WithoutFalsePositives()
+        {
+            var logs = new List<string>();
+            var inspector = new McpStreamInspector(101, msg => logs.Add(msg));
+
+            var reqBody1 = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"auth_step\",\"arguments\":{\"pin\":123456,\"bootstrap_pin\":654321,\"otp\":998877,\"passcode\":4455}}}";
+            var reqBytes1 = Encoding.UTF8.GetBytes(BuildHttpRequest(reqBody1));
+            inspector.OnRequestBytes(reqBytes1, 0, reqBytes1.Length);
+
+            var reqBody2 = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"ui_step\",\"arguments\":{\"spine\":10,\"laptop\":20}}}";
+            var reqBytes2 = Encoding.UTF8.GetBytes(BuildHttpRequest(reqBody2));
+            inspector.OnRequestBytes(reqBytes2, 0, reqBytes2.Length);
+
+            TestUtil.Assert(logs.Count == 2, "Expected 2 log lines, got " + logs.Count);
+            var line1 = logs[0];
+            TestUtil.Assert(line1.Contains("pin=[redacted]") && line1.Contains("bootstrap_pin=[redacted]") && line1.Contains("otp=[redacted]") && line1.Contains("passcode=[redacted]"),
+                "PIN/OTP/passcode numeric values must be redacted: " + line1);
+            TestUtil.Assert(!line1.Contains("123456") && !line1.Contains("654321") && !line1.Contains("998877") && !line1.Contains("4455"),
+                "Sensitive numeric values must not leak: " + line1);
+
+            var line2 = logs[1];
+            TestUtil.Assert(line2.Contains("spine=10") && line2.Contains("laptop=20"),
+                "Non-sensitive words containing pin/otp substrings must not be over-redacted: " + line2);
         }
     }
 }

@@ -13,14 +13,23 @@ namespace CuaLinkClient
         public int? DriverPortOverride { get; private set; }
         public string TokenOverride { get; private set; }
         public string TunnelTokenOverride { get; private set; }
+        public bool TokenFromCli { get; private set; }
+        public bool TunnelTokenFromCli { get; private set; }
         public string HostCertSha256Override { get; private set; }
         public bool Debug { get; private set; }
         public bool Ephemeral { get; private set; }
+        public bool AllowInsecureConfig { get; private set; }
         public string BootstrapPin { get; private set; }
+        public bool BootstrapPinFromCli { get; private set; }
         public bool ShowHelp { get; private set; }
         public bool ShowVersion { get; private set; }
 
         public static bool TryParse(string[] args, string baseDir, out ClientCliOptions options, out string error)
+        {
+            return TryParse(args, baseDir, Environment.GetEnvironmentVariable, out options, out error);
+        }
+
+        internal static bool TryParse(string[] args, string baseDir, Func<string, string> envReader, out ClientCliOptions options, out string error)
         {
             options = new ClientCliOptions
             {
@@ -64,10 +73,12 @@ namespace CuaLinkClient
                     case "--token":
                         if (!CliArgReader.TryReadValue(args, ref i, arg, out string tok, out error)) return false;
                         options.TokenOverride = tok;
+                        options.TokenFromCli = true;
                         break;
                     case "--tunnel-token":
                         if (!CliArgReader.TryReadValue(args, ref i, arg, out string ttok, out error)) return false;
                         options.TunnelTokenOverride = ttok;
+                        options.TunnelTokenFromCli = true;
                         break;
                     case "--cert-sha256":
                         if (!CliArgReader.TryReadNonEmptyValue(args, ref i, arg, out string fp, out error)) return false;
@@ -76,9 +87,13 @@ namespace CuaLinkClient
                     case "--ephemeral":
                         options.Ephemeral = true;
                         break;
+                    case "--allow-insecure-config":
+                        options.AllowInsecureConfig = true;
+                        break;
                     case "--bootstrap-pin":
                         if (!CliArgReader.TryReadNonEmptyValue(args, ref i, arg, out string pin, out error)) return false;
-                        options.BootstrapPin = pin.Trim();
+                        options.BootstrapPin = BootstrapService.NormalizePin(pin);
+                        options.BootstrapPinFromCli = true;
                         break;
                     case "-d":
                     case "--debug":
@@ -87,6 +102,34 @@ namespace CuaLinkClient
                     default:
                         error = "Unknown option: " + arg;
                         return false;
+                }
+            }
+
+            if (envReader != null)
+            {
+                if (options.Ephemeral)
+                {
+                    if (options.BootstrapPin == null)
+                    {
+                        var envPin = envReader("CUALINK_BOOTSTRAP_PIN");
+                        if (!string.IsNullOrWhiteSpace(envPin))
+                            options.BootstrapPin = BootstrapService.NormalizePin(envPin);
+                    }
+                }
+                else
+                {
+                    if (options.TokenOverride == null)
+                    {
+                        var envToken = envReader("CUALINK_TOKEN");
+                        if (!string.IsNullOrEmpty(envToken))
+                            options.TokenOverride = envToken;
+                    }
+                    if (options.TunnelTokenOverride == null)
+                    {
+                        var envTunnelToken = envReader("CUALINK_TUNNEL_TOKEN");
+                        if (!string.IsNullOrEmpty(envTunnelToken))
+                            options.TunnelTokenOverride = envTunnelToken;
+                    }
                 }
             }
 
@@ -106,12 +149,14 @@ namespace CuaLinkClient
                 return true;
             }
             if (o.ConfigPathExplicit) { error = "--ephemeral cannot be combined with -c/--config."; return false; }
+            if (o.AllowInsecureConfig) { error = "--ephemeral cannot be combined with --allow-insecure-config."; return false; }
             if (o.TokenOverride != null) { error = "--ephemeral cannot be combined with --token."; return false; }
             if (o.TunnelTokenOverride != null) { error = "--ephemeral cannot be combined with --tunnel-token."; return false; }
             if (string.IsNullOrWhiteSpace(o.HostOverride)) { error = "--ephemeral requires --host."; return false; }
+            if (!BootstrapService.IsSafeHostName(o.HostOverride.Trim())) { error = "--ephemeral requires a safe --host (alphanumeric, '.', '-')."; return false; }
             if (!o.TunnelPortOverride.HasValue) { error = "--ephemeral requires --tunnel-port."; return false; }
             if (o.HostCertSha256Override == null || !TunnelTls.IsValidFingerprint(o.HostCertSha256Override)) { error = "--ephemeral requires a valid --cert-sha256."; return false; }
-            if (!BootstrapService.IsValidPin(o.BootstrapPin)) { error = "--ephemeral requires --bootstrap-pin <6 digits>."; return false; }
+            if (!BootstrapService.IsValidPin(o.BootstrapPin)) { error = "--ephemeral requires --bootstrap-pin <32 hex chars> (or CUALINK_BOOTSTRAP_PIN)."; return false; }
             return true;
         }
 
@@ -132,28 +177,52 @@ namespace CuaLinkClient
 
             if (File.Exists(ConfigPath))
             {
-                if (!SafeFileOps.CheckConfigFilePermissions(ConfigPath, out bool readableByOthers, out bool writableByOthers, out string aclDetail))
+                if (isAdmin && !AllowInsecureConfig)
                 {
-                    log?.Invoke("[WARN] Could not verify permissions on config file (" + ConfigPath + "): " + aclDetail);
-                }
-                else if (readableByOthers || writableByOthers)
-                {
-                    if (writableByOthers && isAdmin)
+                    if (!SafeFileOps.IsFileAndAncestorsAdminOnlyAccessible(ConfigPath, out string adminAclReason))
                     {
                         config = new CuaLinkConfig();
-                        error = "Refusing to load config file writable by other users while running elevated (" + ConfigPath + "): " + aclDetail + ".";
+                        error = "Refusing to load config file while running elevated without Administrators/SYSTEM-only ACL (" + ConfigPath + "): " + adminAclReason + ". Store cualink.ini in an Administrators/SYSTEM-only directory, use --ephemeral, or pass --allow-insecure-config to override.";
                         return false;
                     }
+                }
+                else
+                {
+                    if (isAdmin && AllowInsecureConfig)
+                        log?.Invoke("[WARN] --allow-insecure-config is enabled while running elevated; Medium-IL processes on this PC may read or tamper with non-admin-only config/driver files.");
 
-                    // Try to tighten ACLs on writable NTFS volumes; re-check afterward.
-                    CuaLinkUtil.RestrictOwnerOnlyAcl(ConfigPath, isDirectory: false, out _);
-                    if (!SafeFileOps.CheckConfigFilePermissions(ConfigPath, out readableByOthers, out writableByOthers, out aclDetail))
+                    if (!SafeFileOps.CheckConfigFilePermissions(ConfigPath, out bool readableByOthers, out bool writableByOthers, out string aclDetail))
                     {
-                        log?.Invoke("[WARN] Could not re-verify permissions on config file (" + ConfigPath + "): " + aclDetail);
+                        log?.Invoke("[WARN] Could not verify permissions on config file (" + ConfigPath + "): " + aclDetail);
                     }
                     else if (readableByOthers || writableByOthers)
                     {
-                        log?.Invoke("[WARN] Config file has permissive permissions (" + ConfigPath + "): " + aclDetail + ". Restrict NTFS ACLs to the current user/Administrators.");
+                        if (writableByOthers && isAdmin)
+                        {
+                            config = new CuaLinkConfig();
+                            error = "Refusing to load config file writable by other users while running elevated (" + ConfigPath + "): " + aclDetail + ".";
+                            return false;
+                        }
+
+                        // Try to tighten ACLs on writable NTFS volumes; re-check afterward.
+                        CuaLinkUtil.RestrictOwnerOnlyAcl(ConfigPath, isDirectory: false, out _);
+                        if (!SafeFileOps.CheckConfigFilePermissions(ConfigPath, out readableByOthers, out writableByOthers, out aclDetail))
+                        {
+                            log?.Invoke("[WARN] Could not re-verify permissions on config file (" + ConfigPath + "): " + aclDetail);
+                        }
+                        else if (readableByOthers || writableByOthers)
+                        {
+                            log?.Invoke("[WARN] Config file has permissive permissions (" + ConfigPath + "): " + aclDetail + ". Restrict NTFS ACLs to the current user/Administrators.");
+                        }
+                    }
+
+                    if (isAdmin)
+                    {
+                        var cfgDir = Path.GetDirectoryName(ConfigPath);
+                        if (!string.IsNullOrEmpty(cfgDir) && !SafeFileOps.ArePathAndAncestorsAdminOnlyWritable(cfgDir, out _))
+                        {
+                            log?.Invoke("[WARN] Config directory is writable by non-admin/Medium-IL processes (" + cfgDir + "). Store cualink.ini in an Administrators/SYSTEM-only directory (or use --ephemeral) when running elevated.");
+                        }
                     }
                 }
             }
@@ -209,6 +278,13 @@ namespace CuaLinkClient
             {
                 config = cfg;
                 error = "Valid TunnelToken (at least " + CuaLinkConfig.MinTokenLength + " characters, max " + CuaLinkConfig.MaxAuthTokenBytes + " UTF-8 bytes) is not configured. Re-run 'CuaLinkHost.exe init' and copy cualink.ini.";
+                return false;
+            }
+
+            if (string.Equals(cfg.Token, cfg.TunnelToken, StringComparison.Ordinal))
+            {
+                config = cfg;
+                error = "Token and TunnelToken must be different.";
                 return false;
             }
 

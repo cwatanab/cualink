@@ -1,5 +1,6 @@
 using System;
 using System.IO;
+using System.Net;
 using CuaLink.Shared;
 
 namespace CuaLinkHost
@@ -16,14 +17,23 @@ namespace CuaLinkHost
         public int? FwPortOverride { get; private set; }
         public string TokenOverride { get; private set; }
         public string TunnelTokenOverride { get; private set; }
+        public bool TokenFromCli { get; private set; }
+        public bool TunnelTokenFromCli { get; private set; }
         public bool RegenToken { get; private set; }
         public bool RegenCert { get; private set; }
         public bool Debug { get; private set; }
         public bool Bootstrap { get; private set; }
+        public bool AllowPublic { get; private set; }
+        public IPAddress BindAddress { get; private set; }
         public bool ShowHelp { get; private set; }
         public bool ShowVersion { get; private set; }
 
         public static bool TryParse(string[] args, string baseDir, out HostCliOptions options, out string error)
+        {
+            return TryParse(args, baseDir, Environment.GetEnvironmentVariable, out options, out error);
+        }
+
+        internal static bool TryParse(string[] args, string baseDir, Func<string, string> envReader, out HostCliOptions options, out string error)
         {
             options = new HostCliOptions
             {
@@ -102,10 +112,12 @@ namespace CuaLinkHost
                     case "--token":
                         if (!CliArgReader.TryReadValue(args, ref i, arg, out string tok, out error)) return false;
                         options.TokenOverride = tok;
+                        options.TokenFromCli = true;
                         break;
                     case "--tunnel-token":
                         if (!CliArgReader.TryReadValue(args, ref i, arg, out string ttok, out error)) return false;
                         options.TunnelTokenOverride = ttok;
+                        options.TunnelTokenFromCli = true;
                         break;
                     case "--regen-token":
                         options.RegenToken = true;
@@ -116,6 +128,18 @@ namespace CuaLinkHost
                     case "-b":
                     case "--bootstrap":
                         options.Bootstrap = true;
+                        break;
+                    case "--allow-public":
+                        options.AllowPublic = true;
+                        break;
+                    case "--bind":
+                        if (!CliArgReader.TryReadNonEmptyValue(args, ref i, arg, out string bindRaw, out error)) return false;
+                        if (!IPAddress.TryParse(bindRaw, out IPAddress bindIp))
+                        {
+                            error = "Invalid IP address for --bind: " + bindRaw;
+                            return false;
+                        }
+                        options.BindAddress = bindIp;
                         break;
                     case "-d":
                     case "--debug":
@@ -143,6 +167,34 @@ namespace CuaLinkHost
             {
                 error = "--port can only be used with the 'fw' command (use --tunnel-port or --mcp-port instead).";
                 return false;
+            }
+
+            if (options.AllowPublic && (options.Command != "fw" || options.FwAction != "add"))
+            {
+                error = "--allow-public can only be used with the 'fw add' command.";
+                return false;
+            }
+
+            if (options.BindAddress != null && options.Command != "run")
+            {
+                error = "--bind can only be used with the 'run' command.";
+                return false;
+            }
+
+            if (envReader != null && (options.Command == "run" || options.Command == "init"))
+            {
+                if (options.TokenOverride == null)
+                {
+                    var envToken = envReader("CUALINK_TOKEN");
+                    if (!string.IsNullOrEmpty(envToken))
+                        options.TokenOverride = envToken;
+                }
+                if (options.TunnelTokenOverride == null)
+                {
+                    var envTunnelToken = envReader("CUALINK_TUNNEL_TOKEN");
+                    if (!string.IsNullOrEmpty(envTunnelToken))
+                        options.TunnelTokenOverride = envTunnelToken;
+                }
             }
 
             return true;
@@ -237,8 +289,13 @@ namespace CuaLinkHost
                 LocalDriverPort = cfg.LocalDriverPort,
                 Token = options.TokenOverride != null ? options.TokenOverride.Trim() : cfg.Token,
                 TunnelToken = options.TunnelTokenOverride != null ? options.TunnelTokenOverride.Trim() : cfg.TunnelToken,
-                HostCertSha256 = cfg.HostCertSha256
+                HostCertSha256 = cfg.HostCertSha256,
+                ExpectedDriverSha256 = cfg.ExpectedDriverSha256,
+                ExpectedDriverUiaSha256 = cfg.ExpectedDriverUiaSha256
             };
+
+            if (TryPopulateDriverHashesFromDir(configDir, cfg, effectiveCfg, forceUpdate: forceSave))
+                persistedFieldsChanged = true;
 
             // Normalize before validation so stripped line breaks/whitespace cannot bypass token length check.
             effectiveCfg.Normalize();
@@ -332,6 +389,100 @@ namespace CuaLinkHost
 
             config = effectiveCfg;
             return true;
+        }
+
+        private static bool TryPopulateDriverHashesFromDir(string dir, CuaLinkConfig persistedCfg, CuaLinkConfig effectiveCfg, bool forceUpdate)
+        {
+            if (string.IsNullOrWhiteSpace(dir)) return false;
+            bool changed = false;
+
+            var driverPath = Path.Combine(dir, "cua-driver.exe");
+            if (File.Exists(driverPath) && !SafeFileOps.IsReparsePoint(driverPath))
+            {
+                if (forceUpdate || !TunnelTls.IsValidFingerprint(persistedCfg.ExpectedDriverSha256))
+                {
+                    try
+                    {
+                        var hash = SafeFileOps.ComputeFileSha256Hex(driverPath);
+                        if (!string.Equals(persistedCfg.ExpectedDriverSha256, hash, StringComparison.OrdinalIgnoreCase))
+                        {
+                            persistedCfg.ExpectedDriverSha256 = hash;
+                            changed = true;
+                        }
+                        effectiveCfg.ExpectedDriverSha256 = hash;
+                    }
+                    catch { }
+                }
+            }
+
+            var uiaPath = Path.Combine(dir, "cua-driver-uia.exe");
+            if (File.Exists(uiaPath) && !SafeFileOps.IsReparsePoint(uiaPath))
+            {
+                if (forceUpdate || !TunnelTls.IsValidFingerprint(persistedCfg.ExpectedDriverUiaSha256))
+                {
+                    try
+                    {
+                        var hash = SafeFileOps.ComputeFileSha256Hex(uiaPath);
+                        if (!string.Equals(persistedCfg.ExpectedDriverUiaSha256, hash, StringComparison.OrdinalIgnoreCase))
+                        {
+                            persistedCfg.ExpectedDriverUiaSha256 = hash;
+                            changed = true;
+                        }
+                        effectiveCfg.ExpectedDriverUiaSha256 = hash;
+                    }
+                    catch { }
+                }
+            }
+
+            return changed;
+        }
+
+        /// <summary>
+        /// Creates a copy of <paramref name="baseConfig"/> with fresh ephemeral session Token and/or TunnelToken
+        /// so bootstrap delivery never exposes persistent cualink.ini tokens unless explicitly overridden.
+        /// </summary>
+        internal static CuaLinkConfig CreateBootstrapSessionConfig(
+            CuaLinkConfig baseConfig,
+            bool keepToken = false,
+            bool keepTunnelToken = false)
+        {
+            if (baseConfig == null) throw new ArgumentNullException(nameof(baseConfig));
+
+            string sessionToken = keepToken ? baseConfig.Token : null;
+            if (!keepToken)
+            {
+                do
+                {
+                    sessionToken = CuaLinkUtil.GenerateToken();
+                }
+                while (string.Equals(sessionToken, baseConfig.Token, StringComparison.Ordinal) ||
+                       string.Equals(sessionToken, baseConfig.TunnelToken, StringComparison.Ordinal));
+            }
+
+            string sessionTunnelToken = keepTunnelToken ? baseConfig.TunnelToken : null;
+            if (!keepTunnelToken)
+            {
+                do
+                {
+                    sessionTunnelToken = CuaLinkUtil.GenerateToken();
+                }
+                while (string.Equals(sessionTunnelToken, sessionToken, StringComparison.Ordinal) ||
+                       string.Equals(sessionTunnelToken, baseConfig.Token, StringComparison.Ordinal) ||
+                       string.Equals(sessionTunnelToken, baseConfig.TunnelToken, StringComparison.Ordinal));
+            }
+
+            return new CuaLinkConfig
+            {
+                HostAddress = baseConfig.HostAddress,
+                TunnelPort = baseConfig.TunnelPort,
+                McpForwardPort = baseConfig.McpForwardPort,
+                LocalDriverPort = baseConfig.LocalDriverPort,
+                Token = sessionToken,
+                TunnelToken = sessionTunnelToken,
+                HostCertSha256 = baseConfig.HostCertSha256,
+                ExpectedDriverSha256 = baseConfig.ExpectedDriverSha256,
+                ExpectedDriverUiaSha256 = baseConfig.ExpectedDriverUiaSha256
+            };
         }
     }
 }

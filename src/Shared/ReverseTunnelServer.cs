@@ -16,8 +16,22 @@ namespace CuaLink.Shared
         private static readonly byte[] Http503NoClientBytes = BuildHttp503Bytes("CuaLink: target PC is not connected.\r\n");
         private static readonly byte[] Http503MaxStreamsBytes = BuildHttp503Bytes("CuaLink: maximum concurrent streams reached.\r\n");
 
+        public const int DefaultAuthFailureThreshold = 5;
+        public const int DefaultAuthBackoffBaseMs = 2000;
+        public const int DefaultAuthBackoffMaxMs = 60000;
+        private const int MaxTrackedAuthFailureIps = 1024;
+        private const long AuthFailureResetWindowMs = 5 * 60 * 1000;
+
+        private struct AuthFailureRecord
+        {
+            public int Failures;
+            public long LastFailureMs;
+            public long BlockedUntilMs;
+        }
+
         private readonly int _controlPort;
         private readonly int _forwardPort;
+        private readonly IPAddress _bindAddress;
         private readonly byte[] _expectedTokenBytes;
         private readonly X509Certificate2 _serverCertificate;
         private readonly Action<string> _log;
@@ -27,6 +41,9 @@ namespace CuaLink.Shared
         private readonly int _readIdleTimeoutMs;
         private readonly int _sessionProbeTimeoutMs;
         private readonly int _maxConcurrentStreams;
+        private readonly int _authFailureThreshold;
+        private readonly int _authBackoffBaseMs;
+        private readonly int _authBackoffMaxMs;
         private readonly BootstrapService _bootstrap;
 
         private volatile TcpListener _controlListener;
@@ -38,7 +55,10 @@ namespace CuaLink.Shared
         private readonly object _sessionLock = new object();
         private readonly object _notifyLock = new object();
         private readonly object _pendingAuthLock = new object();
+        private readonly object _authFailureLock = new object();
         private readonly Dictionary<IPAddress, int> _pendingAuthByIp = new Dictionary<IPAddress, int>();
+        private readonly Dictionary<IPAddress, AuthFailureRecord> _authFailuresByIp = new Dictionary<IPAddress, AuthFailureRecord>();
+        private readonly Stopwatch _clock = Stopwatch.StartNew();
         private readonly SemaphoreSlim _http503RejectSlots = new SemaphoreSlim(8, 8);
         private TunnelSession _activeSession;
         private string _activeSessionRemoteEp;
@@ -73,7 +93,11 @@ namespace CuaLink.Shared
             int maxConcurrentStreams = TunnelProtocol.MaxConcurrentStreams,
             Action<string> debugLog = null,
             BootstrapService bootstrap = null,
-            int sessionProbeTimeoutMs = TunnelProtocol.DefaultSessionProbeTimeoutMs)
+            int sessionProbeTimeoutMs = TunnelProtocol.DefaultSessionProbeTimeoutMs,
+            IPAddress bindAddress = null,
+            int authFailureThreshold = DefaultAuthFailureThreshold,
+            int authBackoffBaseMs = DefaultAuthBackoffBaseMs,
+            int authBackoffMaxMs = DefaultAuthBackoffMaxMs)
         {
             if (controlPort < 0 || controlPort > 65535)
                 throw new ArgumentOutOfRangeException(nameof(controlPort), "Control port must be between 0 and 65535.");
@@ -97,9 +121,16 @@ namespace CuaLink.Shared
                 throw new ArgumentOutOfRangeException(nameof(maxConcurrentStreams), "Max concurrent streams must be positive.");
             if (sessionProbeTimeoutMs <= 0)
                 throw new ArgumentOutOfRangeException(nameof(sessionProbeTimeoutMs), "Session probe timeout must be positive.");
+            if (authFailureThreshold <= 0)
+                throw new ArgumentOutOfRangeException(nameof(authFailureThreshold), "Auth failure threshold must be positive.");
+            if (authBackoffBaseMs <= 0)
+                throw new ArgumentOutOfRangeException(nameof(authBackoffBaseMs), "Auth backoff base must be positive.");
+            if (authBackoffMaxMs < authBackoffBaseMs)
+                throw new ArgumentOutOfRangeException(nameof(authBackoffMaxMs), "Auth backoff max must be >= base.");
 
             _controlPort = controlPort;
             _forwardPort = forwardPort;
+            _bindAddress = bindAddress ?? IPAddress.Any;
             _expectedTokenBytes = expectedTokenBytes;
             _serverCertificate = serverCertificate;
             _log = log ?? (_ => { });
@@ -109,6 +140,9 @@ namespace CuaLink.Shared
             _readIdleTimeoutMs = readIdleTimeoutMs;
             _sessionProbeTimeoutMs = sessionProbeTimeoutMs;
             _maxConcurrentStreams = maxConcurrentStreams;
+            _authFailureThreshold = authFailureThreshold;
+            _authBackoffBaseMs = authBackoffBaseMs;
+            _authBackoffMaxMs = authBackoffMaxMs;
             _bootstrap = bootstrap;
         }
 
@@ -123,13 +157,16 @@ namespace CuaLink.Shared
             {
                 _cts = new CancellationTokenSource();
 
-                _controlListener = new TcpListener(IPAddress.Any, _controlPort);
+                _controlListener = new TcpListener(_bindAddress, _controlPort);
+                _controlListener.ExclusiveAddressUse = true;
                 _controlListener.Start();
 
                 _forwardListener = new TcpListener(IPAddress.Loopback, _forwardPort);
+                _forwardListener.ExclusiveAddressUse = true;
                 _forwardListener.Start();
 
-                _log("Listening :" + BoundControlPort + " -> 127.0.0.1:" + BoundForwardPort);
+                string bindPrefix = _bindAddress.Equals(IPAddress.Any) ? "" : _bindAddress.ToString();
+                _log("Listening " + bindPrefix + ":" + BoundControlPort + " -> 127.0.0.1:" + BoundForwardPort);
 
                 var ct = _cts.Token;
                 if (Volatile.Read(ref _disposed) != 0)
@@ -159,6 +196,12 @@ namespace CuaLink.Shared
                     var remoteIpEndPoint = client.Client.RemoteEndPoint as IPEndPoint;
                     var remoteEp = remoteIpEndPoint?.ToString() ?? client.Client.RemoteEndPoint?.ToString() ?? "unknown";
                     var remoteIp = NormalizeIpAddress(remoteIpEndPoint?.Address);
+                    if (IsIpAuthBlocked(remoteIp, out long remainingMs))
+                    {
+                        _log("[WARN] Rejected control connection (auth failure backoff " + remainingMs.ToString(CultureInfo.InvariantCulture) + "ms remaining): " + remoteEp);
+                        TunnelProtocol.CloseQuietly(client);
+                        continue;
+                    }
                     if (!TryAcquirePendingAuthSlot(remoteIp))
                     {
                         _log("[WARN] Rejected control connection (too many pending auth connections): " + remoteEp);
@@ -227,7 +270,7 @@ namespace CuaLink.Shared
                         if (first == 'G')
                         {
                             // Reject plaintext HTTP immediately while remaining bounded by _pendingAuthCount (no bootstrap slot, no 2s drain).
-                            await bootstrap.WriteImmediateRejectAsync(client, initialWrapped, preAuthCt).ConfigureAwait(false);
+                            await bootstrap.WriteImmediateRejectAsync(client, initialWrapped, preAuthCt, releasePendingAuthOnce).ConfigureAwait(false);
                             return;
                         }
                         if (first != 0x16)
@@ -260,7 +303,7 @@ namespace CuaLink.Shared
                         {
                             if (bootstrap.State != BootstrapState.Active)
                             {
-                                await bootstrap.WriteImmediateRejectAsync(client, wrapped, preAuthCt).ConfigureAwait(false);
+                                await bootstrap.WriteImmediateRejectAsync(client, wrapped, preAuthCt, releasePendingAuthOnce).ConfigureAwait(false);
                                 return;
                             }
                             releasePendingAuthOnce();
@@ -297,6 +340,7 @@ namespace CuaLink.Shared
                     }
                     if (!authMatched)
                     {
+                        RecordAuthFailure(remoteIp);
                         _log("Rejected connection due to authentication failure: " + remoteEp);
                         if (authFrame.HasValue)
                         {
@@ -309,6 +353,7 @@ namespace CuaLink.Shared
                         }
                         return;
                     }
+                    ClearAuthFailures(remoteIp);
                 }
 
                 bootstrap?.DisableAfterTunnelAuth();
@@ -409,6 +454,101 @@ namespace CuaLink.Shared
             catch
             {
                 return -1;
+            }
+        }
+
+        private bool IsIpAuthBlocked(IPAddress remoteIp, out long remainingMs)
+        {
+            remainingMs = 0;
+            if (remoteIp == null) return false;
+            long now = _clock.ElapsedMilliseconds;
+            lock (_authFailureLock)
+            {
+                if (_authFailuresByIp.TryGetValue(remoteIp, out AuthFailureRecord rec))
+                {
+                    if (rec.BlockedUntilMs > now)
+                    {
+                        remainingMs = rec.BlockedUntilMs - now;
+                        return true;
+                    }
+                    if (now - rec.LastFailureMs >= AuthFailureResetWindowMs)
+                        _authFailuresByIp.Remove(remoteIp);
+                }
+            }
+            return false;
+        }
+
+        private void RecordAuthFailure(IPAddress remoteIp)
+        {
+            if (remoteIp == null) return;
+            long now = _clock.ElapsedMilliseconds;
+            lock (_authFailureLock)
+            {
+                if (_authFailuresByIp.Count >= MaxTrackedAuthFailureIps && !_authFailuresByIp.ContainsKey(remoteIp))
+                {
+                    var expired = new List<IPAddress>();
+                    foreach (var kv in _authFailuresByIp)
+                    {
+                        if (kv.Value.BlockedUntilMs <= now && now - kv.Value.LastFailureMs >= AuthFailureResetWindowMs)
+                            expired.Add(kv.Key);
+                    }
+                    for (int i = 0; i < expired.Count; i++)
+                        _authFailuresByIp.Remove(expired[i]);
+
+                    if (_authFailuresByIp.Count >= MaxTrackedAuthFailureIps)
+                    {
+                        EvictOldestAuthFailureEntry(now);
+                    }
+                }
+
+                _authFailuresByIp.TryGetValue(remoteIp, out AuthFailureRecord rec);
+                if (rec.LastFailureMs > 0 && now - rec.LastFailureMs >= AuthFailureResetWindowMs)
+                    rec.Failures = 0;
+
+                rec.Failures++;
+                rec.LastFailureMs = now;
+                if (rec.Failures >= _authFailureThreshold)
+                {
+                    int shift = Math.Min(rec.Failures - _authFailureThreshold, 10);
+                    long delay = (long)_authBackoffBaseMs << shift;
+                    if (delay > _authBackoffMaxMs || delay <= 0)
+                        delay = _authBackoffMaxMs;
+                    rec.BlockedUntilMs = now + delay;
+                }
+                _authFailuresByIp[remoteIp] = rec;
+            }
+        }
+
+        private void EvictOldestAuthFailureEntry(long now)
+        {
+            IPAddress victimUnblocked = null;
+            long victimUnblockedTime = long.MaxValue;
+            IPAddress victimAny = null;
+            long victimAnyTime = long.MaxValue;
+            foreach (var kv in _authFailuresByIp)
+            {
+                if (kv.Value.LastFailureMs < victimAnyTime)
+                {
+                    victimAnyTime = kv.Value.LastFailureMs;
+                    victimAny = kv.Key;
+                }
+                if (kv.Value.BlockedUntilMs <= now && kv.Value.LastFailureMs < victimUnblockedTime)
+                {
+                    victimUnblockedTime = kv.Value.LastFailureMs;
+                    victimUnblocked = kv.Key;
+                }
+            }
+            var victim = victimUnblocked ?? victimAny;
+            if (victim != null)
+                _authFailuresByIp.Remove(victim);
+        }
+
+        private void ClearAuthFailures(IPAddress remoteIp)
+        {
+            if (remoteIp == null) return;
+            lock (_authFailureLock)
+            {
+                _authFailuresByIp.Remove(remoteIp);
             }
         }
 

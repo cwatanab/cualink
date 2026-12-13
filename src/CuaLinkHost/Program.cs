@@ -10,7 +10,16 @@ namespace CuaLinkHost
         private static int Main(string[] args)
         {
             var baseDir = AppDomain.CurrentDomain.BaseDirectory;
-            if (!HostCliOptions.TryParse(args, baseDir, out HostCliOptions options, out string parseError))
+            bool parsed = HostCliOptions.TryParse(args, baseDir, out HostCliOptions options, out string parseError);
+            // Scrub token env vars immediately so child processes (e.g. elevated netsh) never inherit them.
+            try
+            {
+                Environment.SetEnvironmentVariable("CUALINK_TOKEN", null);
+                Environment.SetEnvironmentVariable("CUALINK_TUNNEL_TOKEN", null);
+            }
+            catch { }
+
+            if (!parsed)
             {
                 CliLogger.ErrorRaw(parseError);
                 PrintUsage();
@@ -37,13 +46,18 @@ namespace CuaLinkHost
             if (options.Command == "fw")
             {
                 CliLogger.Info("CuaLink Host v" + CuaLinkUtil.GetAppVersion());
-                return RunFirewallCommand(options.FwAction, options.ConfigPath, options.ConfigPathExplicit, options.FwPortOverride ?? options.TunnelPortOverride);
+                return RunFirewallCommand(options.FwAction, options.ConfigPath, options.ConfigPathExplicit, options.FwPortOverride ?? options.TunnelPortOverride, options.AllowPublic);
             }
 
             if (options.Command == "init")
                 CliLogger.Info("CuaLink Host v" + CuaLinkUtil.GetAppVersion());
             else
                 CliLogger.Info("CuaLink Host v" + CuaLinkUtil.GetAppVersion() + " started (" + options.ConfigPath + ")");
+
+            if (options.TokenFromCli || options.TunnelTokenFromCli)
+            {
+                CliLogger.Info("[WARN] Passing tokens via CLI arguments exposes them to process listings; prefer CUALINK_TOKEN / CUALINK_TUNNEL_TOKEN environment variables.");
+            }
 
             if (!HostConfigManager.TryLoadOrInit(
                 options,
@@ -71,10 +85,12 @@ namespace CuaLinkHost
                 configDir = baseDir;
             var hostCertPath = CuaLinkConfig.GetHostCertPath(configDir);
 
-            return RunServer(config, mcpConfigPath, hostCertPath, options.Debug, options.Bootstrap, baseDir);
+            bool hasExplicitTokenOverride = options.TokenOverride != null;
+            bool hasExplicitTunnelTokenOverride = options.TunnelTokenOverride != null;
+            return RunServer(config, mcpConfigPath, hostCertPath, options.Debug, options.Bootstrap, options.BindAddress, hasExplicitTokenOverride, hasExplicitTunnelTokenOverride, baseDir);
         }
 
-        private static int RunFirewallCommand(string action, string configPath, bool configPathExplicit, int? portOverride)
+        private static int RunFirewallCommand(string action, string configPath, bool configPathExplicit, int? portOverride, bool allowPublic)
         {
             if (string.IsNullOrEmpty(action))
             {
@@ -111,14 +127,17 @@ namespace CuaLinkHost
                 }
                 case "add":
                 {
-                    CliLogger.Info("Adding firewall rule (" + ruleName + " / TCP " + port + ") (UAC approval required)...");
-                    bool added = HostService.RegisterFirewallRuleAsync(port).GetAwaiter().GetResult();
+                    string profileDesc = allowPublic ? "profile=any" : "profile=private,domain";
+                    CliLogger.Info("Adding firewall rule (" + ruleName + " / TCP " + port + " / " + profileDesc + ") (UAC approval required)...");
+                    bool added = HostService.RegisterFirewallRuleAsync(port, allowPublic: allowPublic).GetAwaiter().GetResult();
                     if (!added)
                     {
                         CliLogger.ErrorRaw("Failed or canceled adding firewall rule.");
                         return 1;
                     }
-                    CliLogger.Info("Added firewall rule (" + ruleName + " / TCP " + port + ").");
+                    CliLogger.Info("Added firewall rule (" + ruleName + " / TCP " + port + " / " + profileDesc + ").");
+                    if (!allowPublic)
+                        CliLogger.Info("Note: Public profile is excluded by default. For direct Ethernet link-local connections classified as Public, run 'CuaLinkHost.exe fw add --allow-public'.");
                     return 0;
                 }
                 case "remove":
@@ -144,7 +163,16 @@ namespace CuaLinkHost
             }
         }
 
-        private static int RunServer(CuaLinkConfig cfg, string mcpConfigPath, string hostCertPath, bool debug, bool bootstrap, string baseDir)
+        private static int RunServer(
+            CuaLinkConfig cfg,
+            string mcpConfigPath,
+            string hostCertPath,
+            bool debug,
+            bool bootstrap,
+            System.Net.IPAddress bindAddress,
+            bool hasExplicitTokenOverride,
+            bool hasExplicitTunnelTokenOverride,
+            string baseDir)
         {
             if (bootstrap)
             {
@@ -156,7 +184,39 @@ namespace CuaLinkHost
                 }
             }
 
-            CliLogger.Info("Endpoint: " + cfg.HostAddress + ":" + cfg.TunnelPort + " -> 127.0.0.1:" + cfg.McpForwardPort + "/mcp (TLS 1.2)");
+            CuaLinkConfig runCfg = cfg;
+            bool usingEphemeralBootstrapMcpToken = false;
+            if (bootstrap)
+            {
+                if (!hasExplicitTokenOverride || !hasExplicitTunnelTokenOverride)
+                {
+                    runCfg = HostConfigManager.CreateBootstrapSessionConfig(
+                        cfg,
+                        keepToken: hasExplicitTokenOverride,
+                        keepTunnelToken: hasExplicitTunnelTokenOverride);
+                    if (!hasExplicitTokenOverride)
+                    {
+                        if (!McpConfigJson.TryUpdateFile(mcpConfigPath, runCfg.McpForwardPort, runCfg.Token, out _, out string mcpErr, CliLogger.Info))
+                        {
+                            CliLogger.ErrorRaw("Startup error: " + mcpErr);
+                            return 1;
+                        }
+                        usingEphemeralBootstrapMcpToken = true;
+                    }
+                }
+
+                if (!hasExplicitTokenOverride && !hasExplicitTunnelTokenOverride)
+                    CliLogger.Info("Bootstrap mode: using ephemeral session Token/TunnelToken (persistent cualink.ini tokens are not distributed)");
+                else if (hasExplicitTokenOverride && hasExplicitTunnelTokenOverride)
+                    CliLogger.Info("[WARN] Bootstrap mode: explicit Token and TunnelToken overrides will be distributed to the bootstrapping client.");
+                else if (hasExplicitTokenOverride)
+                    CliLogger.Info("[WARN] Bootstrap mode: explicit Token override will be distributed; TunnelToken rotated to an ephemeral session value.");
+                else
+                    CliLogger.Info("[WARN] Bootstrap mode: explicit TunnelToken override will be distributed; Token rotated to an ephemeral session value.");
+            }
+
+            string bindInfo = bindAddress != null ? " [bind " + bindAddress + "]" : "";
+            CliLogger.Info("Endpoint: " + runCfg.HostAddress + ":" + runCfg.TunnelPort + bindInfo + " -> 127.0.0.1:" + runCfg.McpForwardPort + "/mcp (TLS 1.2)");
             CliLogger.Info("MCP config: " + mcpConfigPath);
             if (debug)
                 CliLogger.Info("Debug mode enabled");
@@ -171,11 +231,11 @@ namespace CuaLinkHost
                     serverCert = TunnelTls.LoadPfxCertificate(hostCertPath);
                     BootstrapService bootstrapService = null;
                     if (bootstrap)
-                        bootstrapService = CreateBootstrap(cfg, serverCert, baseDir);
+                        bootstrapService = CreateBootstrap(runCfg, serverCert, baseDir);
                     server = new ReverseTunnelServer(
-                        cfg.TunnelPort,
-                        cfg.McpForwardPort,
-                        cfg.TunnelToken,
+                        runCfg.TunnelPort,
+                        runCfg.McpForwardPort,
+                        runCfg.TunnelToken,
                         serverCert,
                         CliLogger.Info,
                         (connected, ep) =>
@@ -183,14 +243,15 @@ namespace CuaLinkHost
                             if (connected)
                                 CliLogger.Info("Status: Connected (" + ep + ")");
                             else
-                                CliLogger.Info("Status: Listening :" + cfg.TunnelPort);
+                                CliLogger.Info("Status: Listening :" + runCfg.TunnelPort);
                         },
                         debugLog: debug ? (Action<string>)CliLogger.Debug : null,
-                        bootstrap: bootstrapService);
+                        bootstrap: bootstrapService,
+                        bindAddress: bindAddress);
 
                     server.Start();
                     if (bootstrapService != null)
-                        PrintBootstrapInfo(cfg, bootstrapService);
+                        PrintBootstrapInfo(runCfg, bootstrapService);
                     CliLogger.Info("Press Ctrl+C to stop");
 
                     stopEvent.Wait();
@@ -212,6 +273,10 @@ namespace CuaLinkHost
                     {
                         try { serverCert.Dispose(); } catch { }
                     }
+                    if (usingEphemeralBootstrapMcpToken)
+                    {
+                        try { McpConfigJson.TryUpdateFile(mcpConfigPath, cfg.McpForwardPort, cfg.Token, out _, out _, CliLogger.Info); } catch { }
+                    }
                     shutdownGuard.MarkCleanupDone();
                 }
             }
@@ -231,7 +296,7 @@ namespace CuaLinkHost
         {
             if (!HostService.IsFirewallRulePresent(cfg.TunnelPort))
                 CliLogger.Info("[WARN] Firewall rule for TCP " + cfg.TunnelPort + " not found. Run 'CuaLinkHost.exe fw add' if the target PC cannot connect.");
-            CliLogger.Info("Bootstrap enabled (TLS 1.2 pinned, PIN " + service.Pin + "). Run on the target PC in PowerShell:");
+            CliLogger.Info("Bootstrap enabled (TLS 1.2 pinned, 128-bit token). Run on the target PC in PowerShell:");
             if (BootstrapService.IsSafeHostName(cfg.HostAddress))
                 Console.WriteLine("  " + BootstrapService.BuildOneLiner(cfg.HostAddress, cfg.TunnelPort, service.Pin, service.CertSha256));
             var addrs = BootstrapService.GetLocalIPv4Addresses();
@@ -258,11 +323,13 @@ namespace CuaLinkHost
             Console.WriteLine("Options:");
             Console.WriteLine("  -c, --config <path>       Config file path (default: cualink.ini)");
             Console.WriteLine("  --host <address>          Set or override HostAddress");
+            Console.WriteLine("  --bind <ip>               Bind tunnel listener to a specific local IP (run only)");
             Console.WriteLine("  --tunnel-port <port>      Set or override TunnelPort (1-65535)");
             Console.WriteLine("  --mcp-port <port>         Set or override McpForwardPort (1-65535)");
-            Console.WriteLine("  --token <token>           Set or override Bearer token (32-256 bytes)");
-            Console.WriteLine("  --tunnel-token <token>    Set or override tunnel token (32-256 bytes)");
+            Console.WriteLine("  --token <token>           Set or override Bearer token (prefer env CUALINK_TOKEN)");
+            Console.WriteLine("  --tunnel-token <token>    Set or override tunnel token (prefer env CUALINK_TUNNEL_TOKEN)");
             Console.WriteLine("  --port <port>             Target port for fw add / fw remove / fw status");
+            Console.WriteLine("  --allow-public            Include Public firewall profile for fw add (default: Private,Domain)");
             Console.WriteLine("  --regen-token             Regenerate tokens during init");
             Console.WriteLine("  --regen-cert              Regenerate host TLS certificate during init");
             Console.WriteLine("  -b, --bootstrap           Serve a one-time client bootstrap (PowerShell one-liner) on TunnelPort");

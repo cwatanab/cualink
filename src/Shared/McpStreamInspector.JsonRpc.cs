@@ -27,9 +27,14 @@ namespace CuaLink.Shared
         {
             private static readonly string[] SensitiveKeyFragments =
             {
-                "token", "secret", "password", "passwd", "passphrase", "authorization",
+                "token", "secret", "password", "passwd", "passphrase", "passcode", "authorization",
                 "bearer", "jwt", "apikey", "api_key", "access_key", "private_key", "privatekey",
-                "credential", "cookie"
+                "credential", "cookie", "totp"
+            };
+
+            private static readonly string[] SensitiveExactOrDelimitedTerms =
+            {
+                "pin", "otp"
             };
 
             public static RpcRequestSummary InspectRequest(string json)
@@ -274,6 +279,27 @@ namespace CuaLink.Shared
                 {
                     if (key.IndexOf(SensitiveKeyFragments[k], StringComparison.OrdinalIgnoreCase) >= 0)
                         return true;
+                }
+                for (int k = 0; k < SensitiveExactOrDelimitedTerms.Length; k++)
+                {
+                    if (ContainsDelimitedWord(key, SensitiveExactOrDelimitedTerms[k]))
+                        return true;
+                }
+                return false;
+            }
+
+            private static bool ContainsDelimitedWord(string key, string word)
+            {
+                int idx = 0;
+                while (idx <= key.Length - word.Length)
+                {
+                    int found = key.IndexOf(word, idx, StringComparison.OrdinalIgnoreCase);
+                    if (found < 0) return false;
+                    bool leftOk = found == 0 || !char.IsLetterOrDigit(key[found - 1]);
+                    int after = found + word.Length;
+                    bool rightOk = after == key.Length || !char.IsLetterOrDigit(key[after]);
+                    if (leftOk && rightOk) return true;
+                    idx = found + 1;
                 }
                 return false;
             }

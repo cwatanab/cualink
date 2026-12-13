@@ -56,6 +56,7 @@ namespace CuaLink.Tests
             yield return TestCase.Async("Tunnel_OversizedTokenRejected_AndAbortBarrierPreventsOrphanStreams", Tunnel_OversizedTokenRejected_AndAbortBarrierPreventsOrphanStreams);
             yield return TestCase.Async("Security_Tunnel_PendingAuthPerIpCap_AndHttp503RejectCap", Security_Tunnel_PendingAuthPerIpCap_AndHttp503RejectCap);
             yield return TestCase.Sync("Security_Tunnel_ReplaceExistingAtMaxSlots_DoesNotOrphanStream", Security_Tunnel_ReplaceExistingAtMaxSlots_DoesNotOrphanStream);
+            yield return TestCase.Async("Security_Tunnel_AuthBackoff_BindAddress_AndExpiredCertRejected", Security_Tunnel_AuthBackoff_BindAddress_AndExpiredCertRejected);
         }
 
         private static async Task Tunnel_EndToEnd_SingleStreamEcho()
@@ -1576,6 +1577,100 @@ namespace CuaLink.Tests
                 finally
                 {
                     session.Abort();
+                }
+            }
+        }
+
+        private static async Task Security_Tunnel_AuthBackoff_BindAddress_AndExpiredCertRejected()
+        {
+            var token = CuaLinkUtil.GenerateToken();
+            var wrongTokenBytes = Encoding.UTF8.GetBytes(CuaLinkUtil.GenerateToken());
+            var logs = new ConcurrentQueue<string>();
+
+            // 1) Explicit loopback bind + auth failure backoff after 3 failures
+            using (var echo = new MockEchoServer())
+            using (var server = new ReverseTunnelServer(
+                0, 0, token, TestUtil.TestCert,
+                msg => logs.Enqueue(msg),
+                null,
+                bindAddress: IPAddress.Loopback,
+                authFailureThreshold: 3,
+                authBackoffBaseMs: 300,
+                authBackoffMaxMs: 600))
+            {
+                server.Start();
+                for (int i = 0; i < 3; i++)
+                {
+                    using (var bad = new TcpClient())
+                    using (var wl = new SemaphoreSlim(1, 1))
+                    {
+                        await bad.ConnectAsync(IPAddress.Loopback, server.BoundControlPort);
+                        using (var ssl = await TunnelTls.AuthenticateClientAsync(bad, "127.0.0.1", TestUtil.TestCertSha256, 2000, CancellationToken.None))
+                        {
+                            await TunnelProtocol.WriteFrameAsync(ssl, wl, TunnelFrameType.Auth, 0, wrongTokenBytes, 0, wrongTokenBytes.Length, CancellationToken.None);
+                            var resp = await TunnelProtocol.ReadFrameWithTimeoutAsync(bad, ssl, 2000, CancellationToken.None);
+                            TestUtil.Assert(resp.HasValue && resp.Value.Type == TunnelFrameType.AuthFailed, "Expected AuthFailed #" + i);
+                        }
+                    }
+                }
+
+                // 4th attempt immediately after threshold must be dropped before TLS handshake due to IP backoff
+                using (var blocked = new TcpClient())
+                {
+                    await blocked.ConnectAsync(IPAddress.Loopback, server.BoundControlPort);
+                    await TestUtil.AssertSocketClosesPromptlyAsync(blocked.GetStream(), 1500, "Backed-off IP must be dropped promptly");
+                }
+                TestUtil.Assert(logs.Any(l => l.Contains("auth failure backoff")), "Backoff log must be emitted");
+
+                // After backoff window expires, valid token succeeds cleanly
+                await Task.Delay(400);
+                using (var goodClient = new ReverseTunnelClient("127.0.0.1", server.BoundControlPort, echo.Port, token, TestUtil.TestCertSha256, null, null))
+                {
+                    goodClient.Start();
+                    await TestUtil.WaitUntilAsync(() => server.IsClientConnected, 4000, "Valid client connects after backoff");
+                }
+            }
+
+            // 2) Expired certificate must be rejected even when SHA-256 fingerprint matches
+            var now = DateTimeOffset.UtcNow;
+            using (var expiredCert = TunnelTls.CreateEphemeralTestCertificate(now.AddDays(-10), now.AddDays(-1), out string expiredFp))
+            using (var expiredServer = new ReverseTunnelServer(0, 0, token, expiredCert, null, null))
+            {
+                expiredServer.Start();
+                using (var c = new TcpClient())
+                {
+                    await c.ConnectAsync(IPAddress.Loopback, expiredServer.BoundControlPort);
+                    string authErr = null;
+                    try
+                    {
+                        using (await TunnelTls.AuthenticateClientAsync(c, "127.0.0.1", expiredFp, 2000, CancellationToken.None)) { }
+                    }
+                    catch (System.Security.Authentication.AuthenticationException ex)
+                    {
+                        authErr = ex.Message;
+                    }
+                    TestUtil.Assert(authErr != null && authErr.Contains("expired"), "Expired pinned cert must be rejected: " + authErr);
+                }
+            }
+
+            // 3) Not-yet-valid certificate must also be rejected
+            using (var futureCert = TunnelTls.CreateEphemeralTestCertificate(now.AddDays(1), now.AddDays(10), out string futureFp))
+            using (var futureServer = new ReverseTunnelServer(0, 0, token, futureCert, null, null))
+            {
+                futureServer.Start();
+                using (var c = new TcpClient())
+                {
+                    await c.ConnectAsync(IPAddress.Loopback, futureServer.BoundControlPort);
+                    string authErr = null;
+                    try
+                    {
+                        using (await TunnelTls.AuthenticateClientAsync(c, "127.0.0.1", futureFp, 2000, CancellationToken.None)) { }
+                    }
+                    catch (System.Security.Authentication.AuthenticationException ex)
+                    {
+                        authErr = ex.Message;
+                    }
+                    TestUtil.Assert(authErr != null && authErr.Contains("not yet valid"), "Future pinned cert must be rejected: " + authErr);
                 }
             }
         }

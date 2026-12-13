@@ -155,7 +155,13 @@ namespace CuaLink.Shared
         /// </summary>
         public static X509Certificate2 CreateEphemeralTestCertificate(out string fingerprint)
         {
-            byte[] pfxBytes = CreateSelfSignedPfxBytes("CN=CuaLinkTestHost");
+            var now = DateTimeOffset.UtcNow;
+            return CreateEphemeralTestCertificate(now.AddDays(-1), now.AddYears(10), out fingerprint);
+        }
+
+        internal static X509Certificate2 CreateEphemeralTestCertificate(DateTimeOffset notBefore, DateTimeOffset notAfter, out string fingerprint)
+        {
+            byte[] pfxBytes = CreateSelfSignedPfxBytes("CN=CuaLinkTestHost", notBefore, notAfter);
             try
             {
                 var cert = new X509Certificate2(
@@ -250,6 +256,12 @@ namespace CuaLink.Shared
 
         private static byte[] CreateSelfSignedPfxBytes(string subjectName)
         {
+            var now = DateTimeOffset.UtcNow;
+            return CreateSelfSignedPfxBytes(subjectName, now.AddDays(-1), now.AddYears(10));
+        }
+
+        private static byte[] CreateSelfSignedPfxBytes(string subjectName, DateTimeOffset notBefore, DateTimeOffset notAfter)
+        {
             using (var rsa = RSA.Create(2048))
             {
                 var req = new CertificateRequest(subjectName, rsa, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
@@ -259,8 +271,7 @@ namespace CuaLink.Shared
                     new OidCollection { new Oid("1.3.6.1.5.5.7.3.1") }, // Server Authentication
                     false));
 
-                var now = DateTimeOffset.UtcNow;
-                using (var cert = req.CreateSelfSigned(now.AddDays(-1), now.AddYears(10)))
+                using (var cert = req.CreateSelfSigned(notBefore, notAfter))
                 {
                     return cert.Export(X509ContentType.Pfx, DefaultPfxPassword);
                 }
@@ -335,6 +346,7 @@ namespace CuaLink.Shared
             byte[] expectedBytes = Encoding.ASCII.GetBytes(normalizedExpected);
             string actualObserved = null;
             bool fingerprintMismatch = false;
+            bool certTimeInvalid = false;
 
             RemoteCertificateValidationCallback callback = (sender, certificate, chain, sslPolicyErrors) =>
             {
@@ -346,8 +358,32 @@ namespace CuaLink.Shared
                     byte[] actualBytes = Encoding.ASCII.GetBytes(actualObserved);
                     bool matched = TunnelProtocol.FixedTimeEquals(actualBytes, expectedBytes);
                     if (!matched)
+                    {
                         fingerprintMismatch = true;
-                    return matched;
+                        return false;
+                    }
+
+                    DateTime nowUtc = DateTime.UtcNow;
+                    X509Certificate2 cert2 = certificate as X509Certificate2;
+                    bool ownsCert2 = false;
+                    if (cert2 == null)
+                    {
+                        cert2 = new X509Certificate2(certificate);
+                        ownsCert2 = true;
+                    }
+                    try
+                    {
+                        if (nowUtc < cert2.NotBefore.ToUniversalTime() || nowUtc > cert2.NotAfter.ToUniversalTime())
+                        {
+                            certTimeInvalid = true;
+                            return false;
+                        }
+                    }
+                    finally
+                    {
+                        if (ownsCert2) cert2.Dispose();
+                    }
+                    return true;
                 }
                 catch
                 {
@@ -374,7 +410,7 @@ namespace CuaLink.Shared
                                 checkCertificateRevocation: false).ConfigureAwait(false);
                             return true;
                         }
-                        catch (AuthenticationException) when (!fingerprintMismatch && token.IsCancellationRequested)
+                        catch (AuthenticationException) when (!fingerprintMismatch && !certTimeInvalid && token.IsCancellationRequested)
                         {
                             TunnelProtocol.ThrowCancelOrTimeout(ct, "TLS client handshake timed out");
                             return false;
@@ -385,9 +421,13 @@ namespace CuaLink.Shared
             catch (AuthenticationException ex)
             {
                 try { ssl.Dispose(); } catch { }
-                string detail = actualObserved != null
-                    ? "Host certificate fingerprint mismatch (expected " + normalizedExpected.Substring(0, 12) + "..., got " + actualObserved.Substring(0, Math.Min(12, actualObserved.Length)) + "...)."
-                    : "TLS certificate verification failed: " + ex.Message;
+                string detail;
+                if (certTimeInvalid)
+                    detail = "Host certificate is expired or not yet valid. Re-run 'CuaLinkHost.exe init --regen-cert'.";
+                else if (actualObserved != null)
+                    detail = "Host certificate fingerprint mismatch (expected " + normalizedExpected.Substring(0, 12) + "..., got " + actualObserved.Substring(0, Math.Min(12, actualObserved.Length)) + "...).";
+                else
+                    detail = "TLS certificate verification failed: " + ex.Message;
                 throw new AuthenticationException(detail, ex);
             }
             catch

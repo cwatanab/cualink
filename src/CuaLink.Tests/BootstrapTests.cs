@@ -45,6 +45,8 @@ namespace CuaLink.Tests
             yield return TestCase.Async("Bootstrap_RapidSequentialRequests_DoNotTriggerSlotRace", Bootstrap_RapidSequentialRequests_DoNotTriggerSlotRace);
             yield return TestCase.Sync("Security_Bootstrap_Stage1ProductionScript_ElevatesPowerShellAndUsesProgramData", Security_Bootstrap_Stage1ProductionScript_ElevatesPowerShellAndUsesProgramData);
             yield return TestCase.Async("Security_Bootstrap_ConfigIncludesDriverHashes_AndPlaintextCannotSaturate", Security_Bootstrap_ConfigIncludesDriverHashes_AndPlaintextCannotSaturate);
+            yield return TestCase.Async("Security_Bootstrap_EnvPinAndHostHeaderCrlfGuard", Security_Bootstrap_EnvPinAndHostHeaderCrlfGuard);
+            yield return TestCase.Sync("Security_AuditHardening_DllSearchPathAndPinEviction", Security_AuditHardening_DllSearchPathAndPinEviction);
         }
 
         // ---------- helpers ----------
@@ -134,10 +136,13 @@ namespace CuaLink.Tests
             return BootstrapService.PinnedHttpsGetAsync("127.0.0.1", port, TestUtil.TestCertSha256, path, 64 * 1024 * 1024, 5000, CancellationToken.None);
         }
 
+        private const string SamplePin = "0123456789abcdef0123456789abcdef";
+        private const string SamplePinAlt = "fedcba9876543210fedcba9876543210";
+
         private static string WrongPin(string pin)
         {
-            int v = (int.Parse(pin) + 1) % 1000000;
-            return v.ToString("D6");
+            char flipped = pin[0] == '0' ? '1' : '0';
+            return flipped + pin.Substring(1);
         }
 
         private static string Sha256Hex(byte[] data)
@@ -357,7 +362,7 @@ namespace CuaLink.Tests
                 TestUtil.Assert((await HttpGetAsync(f.Port, "/" + wrong)).Status == 400, "Plaintext wrong PIN should return 400");
                 TestUtil.Assert(f.Service.State == BootstrapState.Active, "Plaintext 400 must not count toward lockout");
 
-                foreach (var p in new[] { "/favicon.ico", "/", "/abc", "/12345", "/1234567", "/favicon.ico", "/robots.txt" })
+                foreach (var p in new[] { "/favicon.ico", "/", "/abc", "/123456", "/" + pin.Substring(0, 31), "/" + pin + "0", "/robots.txt" })
                 {
                     var r = await HttpsGetAsync(f.Port, p);
                     TestUtil.Assert(r.Status == 404, "Non-PIN path " + p + " should be 404, got " + r.Status);
@@ -371,10 +376,15 @@ namespace CuaLink.Tests
                     var r = await HttpsGetAsync(f.Port, "/" + wrong + (i % 2 == 0 ? "" : "/config"));
                     TestUtil.Assert(r.Status == 403, "Wrong PIN should be 403");
                 }
-                TestUtil.Assert(f.Service.State == BootstrapState.LockedOut, "Should be locked out after 5 failures");
-                TestUtil.Assert((await HttpsGetAsync(f.Port, "/" + pin)).Status == 403, "Correct PIN after lockout should be 403");
-                TestUtil.Assert((await HttpsGetAsync(f.Port, "/" + pin + "/config")).Status == 403, "Config after lockout should be 403");
-                TestUtil.Assert((await HttpGetAsync(f.Port, "/favicon.ico")).Status == 403, "Everything after lockout should be 403");
+                // Offending IP (127.0.0.1) is now rate-limited with 403, but global state stays Active so other IPs are not DoS'd.
+                TestUtil.Assert(f.Service.State == BootstrapState.Active, "Per-IP backoff must not globally lock out bootstrap");
+                TestUtil.Assert(f.Service.IsIpPinBlocked("127.0.0.1", out long rem) && rem > 0, "Offending IP must be blocked");
+                TestUtil.Assert((await HttpsGetAsync(f.Port, "/" + pin)).Status == 403, "Correct PIN from blocked IP should be 403");
+                TestUtil.Assert((await HttpsGetAsync(f.Port, "/" + pin + "/config")).Status == 403, "Config from blocked IP should be 403");
+
+                // Another IP must still succeed (no single-attacker global DoS).
+                var otherIpResp = f.Service.ProcessRequest("GET /" + pin + " HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n", isTls: true, IPAddress.Loopback, "10.0.0.99");
+                TestUtil.Assert(otherIpResp.Status == 200, "Other IP must not be DoS'd by offending IP, got " + otherIpResp.Status);
             }
         }
 
@@ -642,9 +652,9 @@ namespace CuaLink.Tests
         private static void Bootstrap_ClientCli_EphemeralCombinations()
         {
             var fp = TestUtil.TestCertSha256;
-            var full = new[] { "--ephemeral", "--host", "10.0.0.1", "--tunnel-port", "9000", "--cert-sha256", fp, "--bootstrap-pin", "123456" };
+            var full = new[] { "--ephemeral", "--host", "10.0.0.1", "--tunnel-port", "9000", "--cert-sha256", fp, "--bootstrap-pin", SamplePin };
             TestUtil.Assert(ClientCliOptions.TryParse(full, "C:\\x", out ClientCliOptions ok, out string err), "Full ephemeral args should parse: " + err);
-            TestUtil.Assert(ok.Ephemeral && ok.BootstrapPin == "123456", "Ephemeral flags");
+            TestUtil.Assert(ok.Ephemeral && ok.BootstrapPin == SamplePin && ok.BootstrapPinFromCli, "Ephemeral flags");
             TestUtil.Assert(ClientCliOptions.TryParse(full.Concat(new[] { "--driver-port", "8181", "--debug" }).ToArray(), "C:\\x", out _, out err), "--driver-port/--debug allowed: " + err);
 
             Action<string[], string> expectFail = (args, why) =>
@@ -657,17 +667,19 @@ namespace CuaLink.Tests
             }
             expectFail(full.Concat(new[] { "-c", "C:\\x\\cualink.ini" }).ToArray(), "--ephemeral + -c should fail");
             expectFail(full.Concat(new[] { "--config", "C:\\x\\cualink.ini" }).ToArray(), "--ephemeral + --config should fail");
+            expectFail(full.Concat(new[] { "--allow-insecure-config" }).ToArray(), "--ephemeral + --allow-insecure-config should fail");
             expectFail(full.Concat(new[] { "--token", CuaLinkUtil.GenerateToken() }).ToArray(), "--ephemeral + --token should fail");
             expectFail(full.Concat(new[] { "--tunnel-token", CuaLinkUtil.GenerateToken() }).ToArray(), "--ephemeral + --tunnel-token should fail");
-            expectFail(new[] { "--ephemeral", "--host", "h", "--tunnel-port", "9000", "--cert-sha256", fp, "--bootstrap-pin", "12a456" }, "Non-digit PIN should fail");
-            expectFail(new[] { "--ephemeral", "--host", "h", "--tunnel-port", "9000", "--cert-sha256", "abc", "--bootstrap-pin", "123456" }, "Bad fingerprint should fail");
-            expectFail(new[] { "--bootstrap-pin", "123456" }, "--bootstrap-pin without --ephemeral should fail");
+            expectFail(new[] { "--ephemeral", "--host", "h", "--tunnel-port", "9000", "--cert-sha256", fp, "--bootstrap-pin", "123456" }, "Weak 6-digit PIN must be rejected");
+            expectFail(new[] { "--ephemeral", "--host", "h", "--tunnel-port", "9000", "--cert-sha256", fp, "--bootstrap-pin", "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz" }, "Non-hex 32-char token should fail");
+            expectFail(new[] { "--ephemeral", "--host", "h", "--tunnel-port", "9000", "--cert-sha256", "abc", "--bootstrap-pin", SamplePin }, "Bad fingerprint should fail");
+            expectFail(new[] { "--bootstrap-pin", SamplePin }, "--bootstrap-pin without --ephemeral should fail");
         }
 
         private static void Bootstrap_ClientCli_EphemeralConfigMerge()
         {
             var fp = TestUtil.TestCertSha256;
-            ClientCliOptions.TryParse(new[] { "--ephemeral", "--host", "10.9.8.7", "--tunnel-port", "9100", "--cert-sha256", fp, "--bootstrap-pin", "123456", "--driver-port", "8181" },
+            ClientCliOptions.TryParse(new[] { "--ephemeral", "--host", "10.9.8.7", "--tunnel-port", "9100", "--cert-sha256", fp, "--bootstrap-pin", SamplePin, "--driver-port", "8181" },
                 "C:\\x", out ClientCliOptions o, out _);
             var fetched = new CuaLinkConfig
             {
@@ -742,9 +754,10 @@ namespace CuaLink.Tests
         private static void Bootstrap_DeleteCommandLine_Shape()
         {
             var cmd = BootDirectoryManager.BuildDeleteCommandLine(@"C:\Temp\cualink-boot-0123456789abcdef");
+            TestUtil.Assert(cmd.StartsWith("/d /v:off /c ", StringComparison.Ordinal), "cmd.exe disables AutoRun and delayed expansion");
             TestUtil.Assert(cmd.Contains("rmdir /s /q \"C:\\Temp\\cualink-boot-0123456789abcdef\""), "rmdir quoted path");
             TestUtil.Assert(cmd.Contains("(1,1,15)"), "15 retries");
-            TestUtil.Assert(cmd.Contains("ping -n 2 127.0.0.1 >nul"), "ping wait");
+            TestUtil.Assert(cmd.Contains("ping.exe\" -n 2 127.0.0.1 >nul"), "full-path ping wait");
             TestUtil.Assert(!cmd.Contains("timeout"), "No timeout command");
         }
 
@@ -812,7 +825,7 @@ namespace CuaLink.Tests
             {
                 var dir = PrepareBootClient(root, withDriver: true);
                 var output = new StringBuilder();
-                int code = await RunEphemeralClientAsync(dir, GetFreePort(), "123456", null, output);
+                int code = await RunEphemeralClientAsync(dir, GetFreePort(), SamplePin, null, output);
                 await AssertEphemeralSelfDeletes(dir, code, output, "Error:");
             }
             finally
@@ -907,7 +920,7 @@ namespace CuaLink.Tests
             {
                 using (var f = StartFixture())
                 {
-                    f.Service.LaunchCommandOverride = "[IO.File]::WriteAllText((Join-Path $dir 'launched.txt'),($al -join ' '))";
+                    f.Service.LaunchCommandOverride = "[IO.File]::WriteAllText((Join-Path $dir 'launched.txt'),(($al -join ' ') + '|PIN=' + $env:CUALINK_BOOTSTRAP_PIN))";
                     var output = await RunStage1Async(f.Port, f.Service.Pin, TestUtil.TestCertSha256, temp);
 
                     var dirs = Directory.GetDirectories(temp, "cualink-boot-*");
@@ -925,8 +938,9 @@ namespace CuaLink.Tests
                         TestUtil.Assert(File.ReadAllBytes(extracted).SequenceEqual(File.ReadAllBytes(Path.Combine(f.BundleDir, name))), "Extracted file differs: " + name);
                     }
                     var launched = File.ReadAllText(Path.Combine(dir, "launched.txt"));
-                    var expectedArgs = "--ephemeral --host 127.0.0.1 --tunnel-port " + f.Port + " --cert-sha256 " + TestUtil.TestCertSha256 + " --bootstrap-pin " + f.Service.Pin;
-                    TestUtil.Assert(launched == expectedArgs, "Launch args mismatch: " + launched);
+                    var expectedArgs = "--ephemeral --host 127.0.0.1 --tunnel-port " + f.Port + " --cert-sha256 " + TestUtil.TestCertSha256;
+                    TestUtil.Assert(!launched.Contains("--bootstrap-pin"), "Stage 1 must pass PIN via CUALINK_BOOTSTRAP_PIN env var, not CLI args: " + launched);
+                    TestUtil.Assert(launched == expectedArgs + "|PIN=" + f.Service.Pin, "Launch args/env mismatch: " + launched);
                     TestUtil.Assert(!f.Service.ConfigDelivered, "Stage 1 script must not fetch the config");
                 }
             }
@@ -1008,7 +1022,7 @@ namespace CuaLink.Tests
                     TunnelToken = CuaLinkUtil.GenerateToken(),
                     HostCertSha256 = TestUtil.TestCertSha256
                 };
-                var svc = new BootstrapService("123456", evilZip, cfg.Serialize(), TestUtil.TestCertSha256, port, null);
+                var svc = new BootstrapService(SamplePin, evilZip, cfg.Serialize(), TestUtil.TestCertSha256, port, null);
                 var launchMarker = Path.Combine(temp, "launched-marker.txt");
                 svc.LaunchCommandOverride = "[IO.File]::WriteAllText('" + launchMarker.Replace("'", "''") + "','launched')";
 
@@ -1046,15 +1060,28 @@ namespace CuaLink.Tests
         {
             using (var f = StartFixture())
             {
+                TestUtil.Assert(f.Service.Pin.Length == BootstrapService.PinHexLength && BootstrapService.IsValidPin(f.Service.Pin),
+                    "Generated bootstrap token must be 32 hex chars (128-bit)");
+
                 var script = f.Service.BuildStage1Script("127.0.0.1");
                 TestUtil.Assert(script.Contains("WindowsBuiltInRole]::Administrator"), "Production Stage 1 must check admin elevation first");
                 TestUtil.Assert(script.Contains(@"System32\WindowsPowerShell\v1.0\powershell.exe"), "Production Stage 1 must elevate System32 PowerShell");
-                TestUtil.Assert(script.Contains("-EncodedCommand"), "Production Stage 1 must pass encoded one-liner to elevated PowerShell");
+                TestUtil.Assert(script.Contains("-EncodedCommand"), "Production Stage 1 must pass encoded re-fetch script to elevated PowerShell");
                 TestUtil.Assert(script.Contains("CommonApplicationData"), "Production Stage 1 must stage under ProgramData");
                 TestUtil.Assert(script.Contains(@"System32\config\systemprofile\AppData\Local\CuaLink"), "Production Stage 1 must include systemprofile fallback against ProgramData squatting");
                 TestUtil.Assert(script.Contains("S-1-5-32-544") && script.Contains("S-1-5-18"), "Production Stage 1 must set Administrators/SYSTEM-only ACL");
-                TestUtil.Assert(!script.Contains("GetTempPath()"), "Production Stage 1 must not stage executables in user-writable %TEMP%");
                 TestUtil.Assert(!script.Contains("-FilePath $exe -Verb RunAs"), "Production Stage 1 must not UAC-elevate an exe from a temp dir");
+
+                // Verify the elevated Stage 1 Base64 payload never embeds the bootstrap token in the command line (SEC-03).
+                var m = System.Text.RegularExpressions.Regex.Match(script, @"FromBase64String\('([A-Za-z0-9+/=]+)'\)");
+                TestUtil.Assert(m.Success, "Production Stage 1 must embed Base64 elevated re-fetch body");
+                var decodedElv = Encoding.UTF8.GetString(Convert.FromBase64String(m.Groups[1].Value));
+                TestUtil.Assert(!decodedElv.Contains(f.Service.Pin), "Elevated PowerShell command line must never embed the bootstrap token");
+                TestUtil.Assert(decodedElv.Contains(TestUtil.TestCertSha256), "Elevated re-fetch body must pin the host certificate SHA-256");
+                TestUtil.Assert(decodedElv.Contains("Remove-Item -LiteralPath $pf -Force"), "Elevated re-fetch body must scrub and delete the temp token file");
+                TestUtil.Assert(decodedElv.Contains("$safePf=$false") && decodedElv.Contains("if($safePf -and "), "Elevated re-fetch finally block must guard scrub/delete against reparse points");
+                TestUtil.Assert(decodedElv.Contains("NotBefore.ToUniversalTime()") && decodedElv.Contains("NotAfter.ToUniversalTime()"), "Elevated re-fetch TLS callback must check certificate validity period");
+                TestUtil.Assert(script.Contains("NotBefore.ToUniversalTime()") && script.Contains("NotAfter.ToUniversalTime()"), "Stage 1 TLS callback must check certificate validity period");
             }
         }
 
@@ -1080,6 +1107,71 @@ namespace CuaLink.Tests
                 var expectedUiaHash = SafeFileOps.ComputeFileSha256Hex(Path.Combine(f.BundleDir, "cua-driver-uia.exe"));
                 TestUtil.Assert(cfg.ExpectedDriverSha256 == expectedDriverHash, "Stage 3 config must carry cua-driver.exe SHA-256");
                 TestUtil.Assert(cfg.ExpectedDriverUiaSha256 == expectedUiaHash, "Stage 3 config must carry cua-driver-uia.exe SHA-256");
+            }
+        }
+
+        private static async Task Security_Bootstrap_EnvPinAndHostHeaderCrlfGuard()
+        {
+            var fp = TestUtil.TestCertSha256;
+            // CUALINK_BOOTSTRAP_PIN env var satisfies --ephemeral without exposing token on CLI
+            var noPinArgs = new[] { "--ephemeral", "--host", "10.0.0.1", "--tunnel-port", "9000", "--cert-sha256", fp };
+            TestUtil.Assert(ClientCliOptions.TryParse(noPinArgs, @"C:\x", k => k == "CUALINK_BOOTSTRAP_PIN" ? SamplePinAlt : null, out var opts, out var err),
+                "Ephemeral env token must parse: " + err);
+            TestUtil.Assert(opts.BootstrapPin == SamplePinAlt && !opts.BootstrapPinFromCli, "Env token value and CLI flag");
+
+            // Host with CRLF or space must be rejected by both ClientCliOptions and BootstrapService.PinnedHttpsGetAsync
+            var badHostArgs = new[] { "--ephemeral", "--host", "127.0.0.1\r\nX-Injected: 1", "--tunnel-port", "9000", "--cert-sha256", fp, "--bootstrap-pin", SamplePin };
+            TestUtil.Assert(!ClientCliOptions.TryParse(badHostArgs, @"C:\x", _ => null, out _, out _), "Unsafe CRLF host must be rejected by CLI parser");
+
+            bool threwHost = false;
+            try
+            {
+                await BootstrapService.PinnedHttpsGetAsync("127.0.0.1\r\nX-Test: 1", 9000, fp, "/" + SamplePin + "/config", 1024, 1000, CancellationToken.None);
+            }
+            catch (ArgumentException) { threwHost = true; }
+            TestUtil.Assert(threwHost, "PinnedHttpsGetAsync must reject unsafe host with CRLF");
+
+            bool threwPath = false;
+            try
+            {
+                await BootstrapService.PinnedHttpsGetAsync("127.0.0.1", 9000, fp, "/" + SamplePin + " HTTP/1.1\r\n", 1024, 1000, CancellationToken.None);
+            }
+            catch (ArgumentException) { threwPath = true; }
+            TestUtil.Assert(threwPath, "PinnedHttpsGetAsync must reject unsafe HTTP path");
+        }
+
+        private static void Security_AuditHardening_DllSearchPathAndPinEviction()
+        {
+            // Verify assembly-level System32-only P/Invoke search path attribute is present.
+            var attrs = typeof(SafeFileOps).Assembly.GetCustomAttributes(typeof(DefaultDllImportSearchPathsAttribute), false);
+            TestUtil.Assert(attrs.Length == 1 && ((DefaultDllImportSearchPathsAttribute)attrs[0]).Paths == DllImportSearchPath.System32,
+                "Assembly must restrict DllImport search paths to System32");
+
+            // Verify one-liner also checks certificate validity window.
+            var oneLiner = BootstrapService.BuildOneLiner("127.0.0.1", 9000, SamplePin, TestUtil.TestCertSha256);
+            TestUtil.Assert(oneLiner.Contains("NotBefore.ToUniversalTime()") && oneLiner.Contains("NotAfter.ToUniversalTime()"),
+                "One-liner TLS callback must check certificate validity period");
+
+            // Verify PIN failure rate-limit table evicts oldest entry instead of failing open at capacity (>1024 IPs).
+            using (var f = StartFixture())
+            {
+                var wrongReq = "GET /" + WrongPin(f.Service.Pin) + " HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
+                for (int i = 0; i < 1024; i++)
+                {
+                    var ip = "10.1." + (i / 256) + "." + (i % 256);
+                    var r = f.Service.ProcessRequest(wrongReq, isTls: true, IPAddress.Loopback, ip);
+                    TestUtil.Assert(r.Status == 403, "Wrong PIN must return 403");
+                }
+
+                // 1025th IP must still be tracked and blocked after MaxPinFailures attempts (must not fail open).
+                const string extraIp = "10.2.0.1";
+                for (int i = 0; i < BootstrapService.MaxPinFailures; i++)
+                {
+                    var r = f.Service.ProcessRequest(wrongReq, isTls: true, IPAddress.Loopback, extraIp);
+                    TestUtil.Assert(r.Status == 403, "Wrong PIN from 1025th IP must return 403");
+                }
+                TestUtil.Assert(f.Service.IsIpPinBlocked(extraIp, out long rem) && rem > 0,
+                    "1025th IP must be rate-limited after eviction, not fail open");
             }
         }
     }

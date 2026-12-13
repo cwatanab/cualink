@@ -46,7 +46,17 @@ namespace CuaLinkClient
 
         private static int MainCore(string[] args, string baseDir)
         {
-            if (!ClientCliOptions.TryParse(args, baseDir, out ClientCliOptions options, out string parseError))
+            bool parsed = ClientCliOptions.TryParse(args, baseDir, out ClientCliOptions options, out string parseError);
+            // Scrub sensitive bootstrap/override env vars immediately so child processes never inherit them.
+            try
+            {
+                Environment.SetEnvironmentVariable("CUALINK_BOOTSTRAP_PIN", null);
+                Environment.SetEnvironmentVariable("CUALINK_TOKEN", null);
+                Environment.SetEnvironmentVariable("CUALINK_TUNNEL_TOKEN", null);
+            }
+            catch { }
+
+            if (!parsed)
             {
                 CliLogger.ErrorRaw(parseError);
                 PrintUsage();
@@ -72,6 +82,11 @@ namespace CuaLinkClient
 
             CliLogger.Info("CuaLink Client v" + CuaLinkUtil.GetAppVersion() + " started (" +
                 (options.Ephemeral ? "ephemeral" : options.ConfigPath) + ")");
+
+            if (options.TokenFromCli || options.TunnelTokenFromCli || options.BootstrapPinFromCli)
+            {
+                CliLogger.Info("[WARN] Passing secrets via CLI arguments exposes them to process listings; prefer CUALINK_TOKEN / CUALINK_TUNNEL_TOKEN / CUALINK_BOOTSTRAP_PIN environment variables.");
+            }
 
             if (!CuaLinkUtil.IsAdministrator())
             {
@@ -107,7 +122,7 @@ namespace CuaLinkClient
                 return 1;
             }
 
-            return RunClientAsync(baseDir, driverPath, config, options.Debug, options.Ephemeral).GetAwaiter().GetResult();
+            return RunClientAsync(baseDir, driverPath, config, options.Debug, options.Ephemeral, options.AllowInsecureConfig).GetAwaiter().GetResult();
         }
 
         private static bool TryFetchEphemeralConfig(ClientCliOptions options, out CuaLinkConfig config)
@@ -139,7 +154,7 @@ namespace CuaLinkClient
             return true;
         }
 
-        private static async Task<int> RunClientAsync(string baseDir, string driverPath, CuaLinkConfig config, bool debug, bool ephemeral)
+        private static async Task<int> RunClientAsync(string baseDir, string driverPath, CuaLinkConfig config, bool debug, bool ephemeral, bool allowInsecureConfig)
         {
             CliLogger.Info("Target: " + config.HostAddress + ":" + config.TunnelPort + " <-> 127.0.0.1:" + config.LocalDriverPort);
             if (debug)
@@ -185,11 +200,37 @@ namespace CuaLinkClient
                             "Local driver port 127.0.0.1:" + config.LocalDriverPort + " is already in use.");
                     }
 
-                    if (ephemeral)
-                        SafeFileOps.VerifyEphemeralDriverHashes(baseDir, driverPath, config);
-
                     var runId = CuaLinkUtil.GenerateRandomHex(8);
                     runtimeDir = RuntimeDirectoryManager.CreateAndLock(baseDir, runId, out runtimeLock, CliLogger.Info);
+
+                    string effectiveDriverDir = baseDir;
+                    string effectiveDriverPath = driverPath;
+                    if (ephemeral)
+                    {
+                        SafeFileOps.VerifyDriverHashes(baseDir, driverPath, config, requireHashes: true);
+                    }
+                    else
+                    {
+                        bool isAdmin = CuaLinkUtil.IsAdministrator();
+                        if (isAdmin && !SafeFileOps.ArePathAndAncestorsAdminOnlyWritable(baseDir, out _))
+                        {
+                            effectiveDriverDir = SafeFileOps.StageDriverBinariesToAdminDir(
+                                baseDir,
+                                runtimeDir,
+                                config,
+                                requireHashes: !allowInsecureConfig,
+                                out effectiveDriverPath,
+                                CliLogger.Info);
+                            if (!TunnelTls.IsValidFingerprint(config.ExpectedDriverSha256))
+                            {
+                                CliLogger.Info("[WARN] Running elevated with --allow-insecure-config and without DriverSha256 in cualink.ini; cua-driver.exe was staged into an admin-only runtime directory without hash verification.");
+                            }
+                        }
+                        else
+                        {
+                            SafeFileOps.VerifyDriverHashes(effectiveDriverDir, effectiveDriverPath, config, requireHashes: false);
+                        }
+                    }
 
                     var cleanupRoots = CuaLinkUtil.IsAdministrator()
                         ? new[] { baseDir, SafeFileOps.GetAdminRuntimeRoot(), SafeFileOps.GetAdminFallbackRuntimeRoot() }
@@ -206,11 +247,25 @@ namespace CuaLinkClient
                     var pidFile = Path.Combine(runtimeDir, "driver.pid");
 
                     CliLogger.Info("Starting driver: 127.0.0.1:" + config.LocalDriverPort);
-                    var drvPsi = BuildDriverStartInfo(baseDir, driverPath, runtimeDir, pipeName, pidFile, config);
+                    var drvPsi = BuildDriverStartInfo(effectiveDriverDir, effectiveDriverPath, runtimeDir, pipeName, pidFile, config);
 
                     driverProc = new Process { StartInfo = drvPsi, EnableRaisingEvents = true };
-                    driverProc.OutputDataReceived += (s, ev) => { if (!string.IsNullOrEmpty(ev.Data)) CliLogger.Info("[driver] " + ev.Data); };
-                    driverProc.ErrorDataReceived += (s, ev) => { if (!string.IsNullOrEmpty(ev.Data)) CliLogger.Info("[driver] " + ev.Data); };
+                    driverProc.OutputDataReceived += (s, ev) =>
+                    {
+                        if (!string.IsNullOrEmpty(ev.Data))
+                        {
+                            var safe = McpStreamInspector.SanitizeInline(ev.Data, 1024);
+                            if (!string.IsNullOrEmpty(safe)) CliLogger.Info("[driver] " + safe);
+                        }
+                    };
+                    driverProc.ErrorDataReceived += (s, ev) =>
+                    {
+                        if (!string.IsNullOrEmpty(ev.Data))
+                        {
+                            var safe = McpStreamInspector.SanitizeInline(ev.Data, 1024);
+                            if (!string.IsNullOrEmpty(safe)) CliLogger.Info("[driver] " + safe);
+                        }
+                    };
                     driverProc.Exited += (s, ev) =>
                     {
                         int driverExitCode = 0;
@@ -388,12 +443,13 @@ namespace CuaLinkClient
             Console.WriteLine("  --host <address>          Override HostAddress for this run");
             Console.WriteLine("  --tunnel-port <port>      Override TunnelPort for this run (1-65535)");
             Console.WriteLine("  --driver-port <port>      Override LocalDriverPort for this run (1-65535)");
-            Console.WriteLine("  --token <token>           Override Bearer token for this run (32-256 bytes)");
-            Console.WriteLine("  --tunnel-token <token>    Override tunnel token for this run (32-256 bytes)");
+            Console.WriteLine("  --token <token>           Override Bearer token (prefer env CUALINK_TOKEN)");
+            Console.WriteLine("  --tunnel-token <token>    Override tunnel token (prefer env CUALINK_TUNNEL_TOKEN)");
             Console.WriteLine("  --cert-sha256 <hex>       Override expected HostCertSha256 fingerprint");
+            Console.WriteLine("  --allow-insecure-config   Allow elevated run from a non-admin-only folder/USB (not recommended)");
             Console.WriteLine("  --ephemeral               Bootstrap mode: fetch settings from host in memory, self-delete on exit");
-            Console.WriteLine("                            (requires --host, --tunnel-port, --cert-sha256, --bootstrap-pin)");
-            Console.WriteLine("  --bootstrap-pin <pin>     6-digit bootstrap PIN (with --ephemeral)");
+            Console.WriteLine("                            (requires --host, --tunnel-port, --cert-sha256, and bootstrap token)");
+            Console.WriteLine("  --bootstrap-pin <hex>     32-hex bootstrap token (prefer env CUALINK_BOOTSTRAP_PIN; with --ephemeral)");
             Console.WriteLine("  -d, --debug               Enable debug logs (tunnel events and MCP summaries)");
             Console.WriteLine("  -v, --version             Show version");
             Console.WriteLine("  -h, --help                Show this help");

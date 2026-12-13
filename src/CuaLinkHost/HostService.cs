@@ -231,7 +231,7 @@ namespace CuaLinkHost
             }
         }
 
-        public static Task<bool> RegisterFirewallRuleAsync(int port, string programPath = null)
+        public static Task<bool> RegisterFirewallRuleAsync(int port, string programPath = null, bool allowPublic = false)
         {
             if (!CuaLinkConfig.IsValidPort(port))
                 return Task.FromResult(false);
@@ -239,7 +239,7 @@ namespace CuaLinkHost
             try
             {
                 string effectiveProgram = programPath ?? GetCurrentExecutablePath();
-                string cmdArgs = BuildAddRuleCmdArguments(port, effectiveProgram, Environment.SystemDirectory);
+                string cmdArgs = BuildAddRuleCmdArguments(port, effectiveProgram, Environment.SystemDirectory, allowPublic);
                 return RunElevatedCmdAsync(cmdArgs);
             }
             catch
@@ -268,27 +268,33 @@ namespace CuaLinkHost
             return deleted ? FirewallDeleteResult.Deleted : FirewallDeleteResult.FailedOrCanceled;
         }
 
-        internal static string BuildAddRuleCmdArguments(int port, string programPath, string systemDirectory)
+        internal static string BuildAddRuleCmdArguments(int port, string programPath, string systemDirectory, bool allowPublic = false)
         {
+            if (string.IsNullOrWhiteSpace(programPath))
+                throw new ArgumentException("Executable path is required for firewall rule registration.", nameof(programPath));
+            if (HasUnsupportedShellChar(programPath))
+                throw new ArgumentException("Program path contains unsupported shell characters.", nameof(programPath));
+            ValidateSystemDirectory(systemDirectory);
+
             string portText = port.ToString(CultureInfo.InvariantCulture);
             string ruleName = GetFirewallRuleName(port);
             ValidateFirewallRuleName(ruleName);
             string netshExe = "\"" + Path.Combine(systemDirectory, "netsh.exe") + "\"";
-
-            string programClause = "";
-            if (!string.IsNullOrWhiteSpace(programPath))
-            {
-                if (HasUnsupportedShellChar(programPath))
-                    throw new ArgumentException("Program path contains unsupported shell characters.", nameof(programPath));
-                programClause = " program=\"" + programPath + "\"";
-            }
+            string programClause = " program=\"" + programPath + "\"";
+            string profileValue = allowPublic ? "any" : "private,domain";
 
             // Use /s /c "..." so cmd.exe preserves inner quotes around netsh.exe and program="..."
             return "/s /c \"" +
                 netshExe + " advfirewall firewall delete rule name=\"" + ruleName + "\" >nul 2>&1 & " +
                 netshExe + " advfirewall firewall add rule name=\"" + ruleName +
                 "\" dir=in action=allow protocol=TCP localport=" + portText +
-                " profile=any remoteip=localsubnet" + programClause + "\"";
+                " profile=" + profileValue + " remoteip=localsubnet" + programClause + "\"";
+        }
+
+        private static void ValidateSystemDirectory(string systemDirectory)
+        {
+            if (string.IsNullOrWhiteSpace(systemDirectory) || !Path.IsPathRooted(systemDirectory) || HasUnsupportedShellChar(systemDirectory))
+                throw new ArgumentException("Invalid system directory path.", nameof(systemDirectory));
         }
 
         internal static void ValidateFirewallRuleName(string ruleName)
@@ -315,6 +321,7 @@ namespace CuaLinkHost
         {
             if (!deletePortRule && !deleteLegacyRule)
                 throw new ArgumentException("At least one firewall rule target must be specified.");
+            ValidateSystemDirectory(systemDirectory);
 
             string portText = port.ToString(CultureInfo.InvariantCulture);
             string ruleName = GetFirewallRuleName(port);

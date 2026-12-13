@@ -277,6 +277,96 @@ namespace CuaLink.Shared
         }
 
         /// <summary>
+        /// Checks whether <paramref name="filePath"/> is a non-reparse regular file owned by
+        /// Administrators/SYSTEM/TrustedInstaller whose DACL grants read/write/modify rights exclusively to
+        /// Administrators/SYSTEM/TrustedInstaller (excluding even the current user's non-admin SID under UAC split-token),
+        /// and whose parent directory hierarchy is Administrators/SYSTEM-only writable.
+        /// Fails closed if ACL inspection is unavailable (e.g. FAT32/exFAT).
+        /// </summary>
+        public static bool IsFileAndAncestorsAdminOnlyAccessible(string filePath, out string reason)
+        {
+            reason = null;
+            if (string.IsNullOrWhiteSpace(filePath))
+            {
+                reason = "path is empty";
+                return false;
+            }
+
+            string full;
+            try
+            {
+                full = Path.GetFullPath(filePath);
+            }
+            catch (Exception ex)
+            {
+                reason = "invalid path: " + ex.Message;
+                return false;
+            }
+
+            if (!File.Exists(full))
+            {
+                reason = "file does not exist";
+                return false;
+            }
+
+            try
+            {
+                var attrs = File.GetAttributes(full);
+                if ((attrs & FileAttributes.ReparsePoint) != 0)
+                {
+                    reason = "file is a reparse point: " + full;
+                    return false;
+                }
+
+                var acl = File.GetAccessControl(full, AccessControlSections.Owner | AccessControlSections.Access);
+                var owner = acl.GetOwner(typeof(SecurityIdentifier));
+                if (!IsAdminOrSystemSid(owner))
+                {
+                    reason = "file is not owned by Administrators/SYSTEM: " + full;
+                    return false;
+                }
+
+                var rules = acl.GetAccessRules(includeExplicit: true, includeInherited: true, targetType: typeof(SecurityIdentifier));
+                var disallowedMask = WriteOrModifyRights | ReadDataRights;
+                foreach (FileSystemAccessRule rule in rules)
+                {
+                    if (rule.AccessControlType != AccessControlType.Allow)
+                        continue;
+                    if ((rule.PropagationFlags & PropagationFlags.InheritOnly) != 0)
+                        continue;
+                    if (IsAdminOrSystemSid(rule.IdentityReference))
+                        continue;
+                    if ((rule.FileSystemRights & disallowedMask) != 0)
+                    {
+                        reason = "non-admin read/write permission (" + rule.IdentityReference.Value + ") on file: " + full;
+                        return false;
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                reason = "ACL verification failed (non-NTFS or access denied) for " + full + ": " + ex.Message;
+                return false;
+            }
+
+            string parentDir;
+            try
+            {
+                parentDir = Path.GetDirectoryName(full);
+            }
+            catch (Exception ex)
+            {
+                reason = "invalid parent directory: " + ex.Message;
+                return false;
+            }
+
+            if (!ArePathAndAncestorsAdminOnlyWritable(parentDir, out reason))
+                return false;
+
+            return true;
+        }
+
+        /// <summary>
         /// Inspects NTFS ACLs on a secret/config file to detect whether principals other than the current user,
         /// Administrators, SYSTEM, or TrustedInstaller have read or write access.
         /// </summary>
@@ -446,28 +536,200 @@ namespace CuaLink.Shared
             }
         }
 
+        public static bool IsReparsePoint(string path)
+        {
+            if (string.IsNullOrWhiteSpace(path)) return false;
+            try
+            {
+                if (!File.Exists(path) && !Directory.Exists(path))
+                    return false;
+                return (File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0;
+            }
+            catch
+            {
+                return true;
+            }
+        }
+
         public static string ComputeFileSha256Hex(string filePath)
         {
-            using (var fs = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.Read))
+            using (var handle = OpenRegularFileForReadNoReparse(filePath))
+            using (var fs = new FileStream(handle, FileAccess.Read, 81920, isAsync: false))
             using (var sha = SHA256.Create())
             {
                 return CuaLinkUtil.ToLowerHex(sha.ComputeHash(fs));
             }
         }
 
+        private static SafeFileHandle OpenRegularFileForReadNoReparse(string filePath)
+        {
+            if (string.IsNullOrWhiteSpace(filePath))
+                throw new ArgumentException("File path must not be empty.", nameof(filePath));
+
+            var extended = ToExtendedPath(Path.GetFullPath(filePath));
+            var handle = CreateFileW(
+                extended,
+                GENERIC_READ,
+                FILE_SHARE_READ,
+                IntPtr.Zero,
+                OPEN_EXISTING,
+                FILE_FLAG_OPEN_REPARSE_POINT,
+                IntPtr.Zero);
+
+            if (handle.IsInvalid)
+            {
+                int err = Marshal.GetLastWin32Error();
+                handle.Dispose();
+                if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND)
+                    throw new FileNotFoundException("File not found: " + filePath, filePath);
+                throw new IOException("Failed to open file (" + err + "): " + filePath, new Win32Exception(err));
+            }
+
+            try
+            {
+                if (!GetFileInformationByHandle(handle, out BY_HANDLE_FILE_INFORMATION info))
+                {
+                    int err = Marshal.GetLastWin32Error();
+                    throw new IOException("Failed to inspect file handle (" + err + "): " + filePath, new Win32Exception(err));
+                }
+                if ((info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0)
+                    throw new IOException("Refusing to read reparse point file: " + filePath);
+                if ((info.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0)
+                    throw new IOException("Refusing to read directory as regular file: " + filePath);
+                return handle;
+            }
+            catch
+            {
+                handle.Dispose();
+                throw;
+            }
+        }
+
+        /// <summary>
+        /// Copies cua-driver.exe (and sibling cua-driver-uia.exe when present and verified) into an
+        /// Administrators/SYSTEM-only subdirectory inside <paramref name="runtimeDir"/> so elevated execution never
+        /// runs binaries directly from a user-writable folder (mitigating Medium-IL TOCTOU replacement and DLL
+        /// search-order hijacking). Source files are opened with FILE_FLAG_OPEN_REPARSE_POINT and hashed during copy
+        /// to eliminate check-then-copy TOCTOU windows.
+        /// </summary>
+        public static string StageDriverBinariesToAdminDir(
+            string sourceBaseDir,
+            string runtimeDir,
+            CuaLinkConfig config,
+            bool requireHashes,
+            out string stagedDriverPath,
+            Action<string> log = null)
+        {
+            if (string.IsNullOrWhiteSpace(sourceBaseDir))
+                throw new ArgumentException("Source directory must not be empty.", nameof(sourceBaseDir));
+            if (string.IsNullOrWhiteSpace(runtimeDir))
+                throw new ArgumentException("Runtime directory must not be empty.", nameof(runtimeDir));
+            if (config == null)
+                throw new ArgumentNullException(nameof(config));
+            if (!ArePathAndAncestorsAdminOnlyWritable(runtimeDir, out string aclReason))
+                throw new UnauthorizedAccessException("Cannot stage elevated driver into non-admin-only runtime directory (" + aclReason + "): " + runtimeDir);
+
+            bool hasExpectedDriver = TunnelTls.IsValidFingerprint(config.ExpectedDriverSha256);
+            if (requireHashes && !hasExpectedDriver)
+                throw new InvalidOperationException("cua-driver.exe SHA-256 hash (DriverSha256) is required when launching elevated from a non-admin-only folder. Re-run 'CuaLinkHost.exe init' with cua-driver.exe present, use --ephemeral, or pass --allow-insecure-config.");
+
+            var srcUia = Path.Combine(sourceBaseDir, "cua-driver-uia.exe");
+            bool uiaExists = File.Exists(srcUia);
+            bool hasExpectedUia = TunnelTls.IsValidFingerprint(config.ExpectedDriverUiaSha256);
+            if (requireHashes && uiaExists && !hasExpectedUia)
+                throw new InvalidOperationException("cua-driver-uia.exe SHA-256 hash (DriverUiaSha256) is required when launching elevated from a non-admin-only folder.");
+            if (hasExpectedUia && !uiaExists)
+                throw new FileNotFoundException("cua-driver-uia.exe not found for integrity verification: " + srcUia);
+
+            var binDir = Path.Combine(runtimeDir, "bin");
+            Directory.CreateDirectory(binDir, BuildAdminOnlyDirectorySecurity());
+            if (!ArePathAndAncestorsAdminOnlyWritable(binDir, out string binAclReason))
+                throw new UnauthorizedAccessException("Staged driver directory failed ACL verification (" + binAclReason + "): " + binDir);
+
+            var srcDriver = Path.Combine(sourceBaseDir, "cua-driver.exe");
+            stagedDriverPath = Path.Combine(binDir, "cua-driver.exe");
+            try
+            {
+                string actualDriverHash = CopyFileStrictNoReparseAndHash(srcDriver, stagedDriverPath);
+                if (hasExpectedDriver && !string.Equals(actualDriverHash, config.ExpectedDriverSha256, StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidOperationException("cua-driver.exe SHA-256 verification failed.");
+
+                if (uiaExists)
+                {
+                    if (hasExpectedUia)
+                    {
+                        var stagedUiaPath = Path.Combine(binDir, "cua-driver-uia.exe");
+                        string actualUiaHash = CopyFileStrictNoReparseAndHash(srcUia, stagedUiaPath);
+                        if (!string.Equals(actualUiaHash, config.ExpectedDriverUiaSha256, StringComparison.OrdinalIgnoreCase))
+                            throw new InvalidOperationException("cua-driver-uia.exe SHA-256 verification failed.");
+                    }
+                    else
+                    {
+                        // Never copy an unverified UIAccess worker into the admin-only staging directory.
+                        log?.Invoke("[WARN] Skipped staging cua-driver-uia.exe because DriverUiaSha256 is not configured in cualink.ini (UIAccess worker disabled).");
+                    }
+                }
+            }
+            catch
+            {
+                try { DeleteDirectoryReparseSafe(binDir); } catch { }
+                throw;
+            }
+
+            log?.Invoke("Staged driver binaries into admin-only runtime directory: " + binDir);
+            return binDir;
+        }
+
+        private static string CopyFileStrictNoReparseAndHash(string sourcePath, string destPath)
+        {
+            using (var srcHandle = OpenRegularFileForReadNoReparse(sourcePath))
+            using (var src = new FileStream(srcHandle, FileAccess.Read, 81920, isAsync: false))
+            using (var dst = new FileStream(destPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            using (var sha = SHA256.Create())
+            {
+                var buffer = new byte[81920];
+                int read;
+                while ((read = src.Read(buffer, 0, buffer.Length)) > 0)
+                {
+                    sha.TransformBlock(buffer, 0, read, null, 0);
+                    dst.Write(buffer, 0, read);
+                }
+                sha.TransformFinalBlock(Array.Empty<byte>(), 0, 0);
+                dst.Flush();
+                return CuaLinkUtil.ToLowerHex(sha.Hash);
+            }
+        }
+
         public static void VerifyEphemeralDriverHashes(string baseDir, string driverPath, CuaLinkConfig config)
         {
-            if (TunnelTls.IsValidFingerprint(config.ExpectedDriverSha256))
+            VerifyDriverHashes(baseDir, driverPath, config, requireHashes: true);
+        }
+
+        public static void VerifyDriverHashes(string baseDir, string driverPath, CuaLinkConfig config, bool requireHashes)
+        {
+            if (config == null) throw new ArgumentNullException(nameof(config));
+
+            bool hasExpectedDriver = TunnelTls.IsValidFingerprint(config.ExpectedDriverSha256);
+            if (requireHashes && !hasExpectedDriver)
+                throw new InvalidOperationException("cua-driver.exe SHA-256 hash is required in ephemeral mode but was not provided.");
+
+            if (hasExpectedDriver)
             {
                 var actual = ComputeFileSha256Hex(driverPath);
                 if (!string.Equals(actual, config.ExpectedDriverSha256, StringComparison.OrdinalIgnoreCase))
                     throw new InvalidOperationException("cua-driver.exe SHA-256 verification failed.");
             }
 
-            if (TunnelTls.IsValidFingerprint(config.ExpectedDriverUiaSha256))
+            var uiaPath = Path.Combine(baseDir, "cua-driver-uia.exe");
+            bool uiaExists = File.Exists(uiaPath);
+            bool hasExpectedUia = TunnelTls.IsValidFingerprint(config.ExpectedDriverUiaSha256);
+
+            if (requireHashes && uiaExists && !hasExpectedUia)
+                throw new InvalidOperationException("cua-driver-uia.exe SHA-256 hash is required in ephemeral mode but was not provided.");
+
+            if (hasExpectedUia)
             {
-                var uiaPath = Path.Combine(baseDir, "cua-driver-uia.exe");
-                if (!File.Exists(uiaPath))
+                if (!uiaExists)
                     throw new FileNotFoundException("cua-driver-uia.exe not found for integrity verification: " + uiaPath);
                 var actualUia = ComputeFileSha256Hex(uiaPath);
                 if (!string.Equals(actualUia, config.ExpectedDriverUiaSha256, StringComparison.OrdinalIgnoreCase))
@@ -679,6 +941,7 @@ namespace CuaLink.Shared
         private const int ERROR_PATH_NOT_FOUND = 3;
         private const int ERROR_NO_MORE_FILES = 18;
 
+        private const uint GENERIC_READ = 0x80000000;
         private const uint DELETE = 0x00010000;
         private const uint FILE_READ_ATTRIBUTES = 0x00000080;
         private const uint FILE_WRITE_ATTRIBUTES = 0x00000100;
@@ -763,6 +1026,7 @@ namespace CuaLink.Shared
             public string cAlternateFileName;
         }
 
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         [DllImport("iphlpapi.dll", SetLastError = true)]
         private static extern uint GetExtendedTcpTable(
             IntPtr pTcpTable,

@@ -471,9 +471,10 @@ namespace CuaLink.Shared
 
         internal static string BuildDeleteCommandLine(string dir)
         {
+            string pingExe = Path.Combine(Environment.SystemDirectory, "ping.exe");
             var sb = new StringBuilder();
-            sb.Append("/d /c \"for /l %i in (1,1,").Append(SelfDeleteRetries.ToString(System.Globalization.CultureInfo.InvariantCulture)).Append(") do ");
-            sb.Append("@(if exist \"").Append(dir).Append("\\\" (rmdir /s /q \"").Append(dir).Append("\" 2>nul & ping -n 2 127.0.0.1 >nul))\"");
+            sb.Append("/d /v:off /c \"for /l %i in (1,1,").Append(SelfDeleteRetries.ToString(System.Globalization.CultureInfo.InvariantCulture)).Append(") do ");
+            sb.Append("@(if exist \"").Append(dir).Append("\\\" (rmdir /s /q \"").Append(dir).Append("\" 2>nul & \"").Append(pingExe).Append("\" -n 2 127.0.0.1 >nul))\"");
             return sb.ToString();
         }
 

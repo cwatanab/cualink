@@ -293,6 +293,10 @@ namespace CuaLink.Shared
             sb.AppendLine("Token=" + Token);
             sb.AppendLine("TunnelToken=" + TunnelToken);
             sb.AppendLine("HostCertSha256=" + HostCertSha256);
+            if (TunnelTls.IsValidFingerprint(ExpectedDriverSha256))
+                sb.AppendLine("DriverSha256=" + ExpectedDriverSha256);
+            if (TunnelTls.IsValidFingerprint(ExpectedDriverUiaSha256))
+                sb.AppendLine("DriverUiaSha256=" + ExpectedDriverUiaSha256);
             return sb.ToString();
         }
 

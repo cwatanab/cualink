@@ -35,6 +35,7 @@ namespace CuaLink.Tests
             yield return TestCase.Sync("McpConfigJson_BomWhitespaceAndLargeObjectOrder", McpConfigJson_BomWhitespaceAndLargeObjectOrder);
             yield return TestCase.Sync("HostService_ExtraShellGuards_AndDeleteCommandValidation", HostService_ExtraShellGuards_AndDeleteCommandValidation);
             yield return TestCase.Sync("Security_ClientCliOptions_RefusesElevatedWritableConfig_AndTightensReadable", Security_ClientCliOptions_RefusesElevatedWritableConfig_AndTightensReadable);
+            yield return TestCase.Sync("Security_HostCli_BindAllowPublicEnvVars_AndBootstrapEphemeralSession", Security_HostCli_BindAllowPublicEnvVars_AndBootstrapEphemeralSession);
         }
 
         private static void HostService_MatchesPort_AllPatterns()
@@ -66,7 +67,10 @@ namespace CuaLink.Tests
             TestUtil.Assert(addCmd.Contains("name=\"cualink-host-9000\""), "Port-scoped rule name in add");
             TestUtil.Assert(addCmd.Contains("remoteip=localsubnet"), "Restricts remoteip to localsubnet");
             TestUtil.Assert(addCmd.Contains("program=\"D:\\Tools\\CuaLinkHost.exe\""), "Restricts program path");
-            TestUtil.Assert(addCmd.Contains("profile=any"), "Keeps profile=any for direct link-local");
+            TestUtil.Assert(addCmd.Contains("profile=private,domain"), "Defaults to profile=private,domain");
+
+            string addPublicCmd = HostService.BuildAddRuleCmdArguments(9000, @"D:\Tools\CuaLinkHost.exe", @"C:\Windows\System32", allowPublic: true);
+            TestUtil.Assert(addPublicCmd.Contains("profile=any"), "Uses profile=any when allowPublic is true");
 
             string delCmd = HostService.BuildDeleteRuleCmdArguments(9001, true, true, @"C:\Windows\System32");
             TestUtil.Assert(delCmd.Contains("name=\"cualink-host-9001\""), "Deletes port-scoped rule");
@@ -518,6 +522,15 @@ namespace CuaLink.Tests
         private static void HostService_ExtraShellGuards_AndDeleteCommandValidation()
         {
             TestUtil.AssertThrows<ArgumentException>(
+                () => HostService.BuildAddRuleCmdArguments(9000, null, @"C:\Windows\System32"),
+                "Null program path must fail closed");
+            TestUtil.AssertThrows<ArgumentException>(
+                () => HostService.BuildAddRuleCmdArguments(9000, "   ", @"C:\Windows\System32"),
+                "Blank program path must fail closed");
+            TestUtil.AssertThrows<ArgumentException>(
+                () => HostService.BuildAddRuleCmdArguments(9000, @"D:\Tools\CuaLinkHost.exe", @"relative\System32"),
+                "Non-rooted system directory must be rejected");
+            TestUtil.AssertThrows<ArgumentException>(
                 () => HostService.BuildAddRuleCmdArguments(9000, @"D:\Tools\trailing\", @"C:\Windows\System32"),
                 "Trailing backslash in program path must be rejected");
             TestUtil.AssertThrows<ArgumentException>(
@@ -562,29 +575,110 @@ namespace CuaLink.Tests
 
                 var usersSid = new SecurityIdentifier(WellKnownSidType.BuiltinUsersSid, null);
 
-                // 1) Elevated load must refuse a file writable by other users BEFORE modifying its ACL.
+                // 0) Elevated load WITHOUT --allow-insecure-config must fail closed on a user-owned/Medium-IL accessible file (SEC-01).
+                TestUtil.Assert(ClientCliOptions.TryParse(new[] { "-c", iniPath }, dir, out var strictOpts, out _), "Parse strict -c");
+                TestUtil.Assert(!strictOpts.TryLoadEffectiveConfig(out _, out string strictErr, null, isAdmin: true),
+                    "Elevated load must fail closed on non-admin-only config without --allow-insecure-config");
+                TestUtil.Assert(strictErr != null && strictErr.Contains("Administrators/SYSTEM-only"),
+                    "Expected admin-only ACL rejection message: " + strictErr);
+
+                // 1) Even with --allow-insecure-config, elevated load must refuse a file writable by other users BEFORE modifying its ACL.
                 var writableAcl = File.GetAccessControl(iniPath);
                 writableAcl.AddAccessRule(new FileSystemAccessRule(usersSid, FileSystemRights.WriteData, AccessControlType.Allow));
                 File.SetAccessControl(iniPath, writableAcl);
 
-                TestUtil.Assert(ClientCliOptions.TryParse(new[] { "-c", iniPath }, dir, out var opts, out _), "Parse -c");
+                TestUtil.Assert(ClientCliOptions.TryParse(new[] { "-c", iniPath, "--allow-insecure-config" }, dir, out var opts, out _), "Parse -c --allow-insecure-config");
                 var logs = new List<string>();
                 TestUtil.Assert(!opts.TryLoadEffectiveConfig(out _, out string err, logs.Add, isAdmin: true),
-                    "Elevated load must reject config file writable by other users");
+                    "Elevated load must reject config file writable by other users even with --allow-insecure-config");
                 TestUtil.Assert(err != null && err.Contains("writable by other users"), "Unexpected error: " + err);
                 TestUtil.Assert(SafeFileOps.CheckConfigFilePermissions(iniPath, out _, out bool stillWritable, out _) && stillWritable,
                     "Elevated rejection must not silently overwrite the file DACL before failing");
 
-                // 2) Readable-only by BuiltinUsers (not writable) should be tightened and loaded cleanly.
+                // 2) With --allow-insecure-config, readable-only by BuiltinUsers should tighten and load with warnings.
                 var readableOnlyAcl = SafeFileOps.BuildOwnerOnlyFileSecurity();
                 readableOnlyAcl.AddAccessRule(new FileSystemAccessRule(usersSid, FileSystemRights.ReadData, AccessControlType.Allow));
                 File.SetAccessControl(iniPath, readableOnlyAcl);
 
+                logs.Clear();
                 TestUtil.Assert(opts.TryLoadEffectiveConfig(out var loaded, out string readErr, logs.Add, isAdmin: true),
-                    "Readable-only config should auto-tighten and load: " + readErr);
+                    "Readable-only config with --allow-insecure-config should auto-tighten and load: " + readErr);
                 TestUtil.Assert(loaded.Token == src.Token, "Loaded token mismatch");
                 TestUtil.Assert(SafeFileOps.CheckConfigFilePermissions(iniPath, out bool readAfter, out bool writeAfter, out _) && !readAfter && !writeAfter,
                     "Auto-tighten must remove BuiltinUsers read access");
+                TestUtil.Assert(logs.Exists(l => l.Contains("--allow-insecure-config")),
+                    "Must warn when --allow-insecure-config is active");
+                TestUtil.Assert(logs.Exists(l => l.Contains("Config directory is writable by non-admin/Medium-IL")),
+                    "Elevated load from user-writable temp directory must warn about Medium-IL directory risk");
+
+                // 3) Client must reject identical Token and TunnelToken (SEC-08).
+                var sameTok = CuaLinkUtil.GenerateToken();
+                TestUtil.Assert(ClientCliOptions.TryParse(new[] { "-c", iniPath, "--token", sameTok, "--tunnel-token", sameTok }, dir, out var sameOpts, out _), "Parse same tokens");
+                TestUtil.Assert(sameOpts.TokenFromCli && sameOpts.TunnelTokenFromCli, "CLI token flags must be tracked");
+                TestUtil.Assert(!sameOpts.TryLoadEffectiveConfig(out _, out string sameErr, null, isAdmin: false) && sameErr.Contains("must be different"),
+                    "Client must reject identical Token and TunnelToken: " + sameErr);
+            }
+            finally
+            {
+                CuaLinkUtil.DeleteDirectoryForcefully(dir);
+            }
+        }
+
+        private static void Security_HostCli_BindAllowPublicEnvVars_AndBootstrapEphemeralSession()
+        {
+            var dir = TestUtil.CreateTempDir();
+            try
+            {
+                // --bind valid on run, rejected on init/fw and invalid IP
+                TestUtil.Assert(HostCliOptions.TryParse(new[] { "run", "--bind", "127.0.0.1" }, dir, out var bindOpts, out var bindErr) &&
+                    bindOpts.BindAddress != null && bindOpts.BindAddress.ToString() == "127.0.0.1", "run --bind 127.0.0.1: " + bindErr);
+                TestUtil.Assert(!HostCliOptions.TryParse(new[] { "run", "--bind", "not-an-ip" }, dir, out _, out _), "invalid --bind rejected");
+                TestUtil.Assert(!HostCliOptions.TryParse(new[] { "init", "--bind", "127.0.0.1" }, dir, out _, out _), "init --bind rejected");
+
+                // --allow-public valid only on fw add
+                TestUtil.Assert(HostCliOptions.TryParse(new[] { "fw", "add", "--allow-public" }, dir, out var fwPub, out _) && fwPub.AllowPublic, "fw add --allow-public");
+                TestUtil.Assert(!HostCliOptions.TryParse(new[] { "fw", "remove", "--allow-public" }, dir, out _, out _), "fw remove --allow-public rejected");
+                TestUtil.Assert(!HostCliOptions.TryParse(new[] { "run", "--allow-public" }, dir, out _, out _), "run --allow-public rejected");
+
+                // Env var fallback and CLI precedence
+                var envTok = CuaLinkUtil.GenerateToken();
+                var envTunTok = CuaLinkUtil.GenerateToken();
+                var cliTok = CuaLinkUtil.GenerateToken();
+                Func<string, string> env = k => k == "CUALINK_TOKEN" ? envTok : (k == "CUALINK_TUNNEL_TOKEN" ? envTunTok : null);
+                TestUtil.Assert(HostCliOptions.TryParse(new[] { "run" }, dir, env, out var envHostOpts, out _), "host env parse");
+                TestUtil.Assert(envHostOpts.TokenOverride == envTok && envHostOpts.TunnelTokenOverride == envTunTok && !envHostOpts.TokenFromCli && !envHostOpts.TunnelTokenFromCli, "host env tokens loaded without CLI flag");
+                TestUtil.Assert(HostCliOptions.TryParse(new[] { "run", "--token", cliTok }, dir, env, out var cliOverrideOpts, out _), "host cli override parse");
+                TestUtil.Assert(cliOverrideOpts.TokenOverride == cliTok && cliOverrideOpts.TunnelTokenOverride == envTunTok && cliOverrideOpts.TokenFromCli && !cliOverrideOpts.TunnelTokenFromCli, "CLI --token overrides env and sets CLI flag");
+
+                // init records cua-driver.exe / cua-driver-uia.exe SHA-256 hashes when present
+                var drvPath = Path.Combine(dir, "cua-driver.exe");
+                var uiaPath = Path.Combine(dir, "cua-driver-uia.exe");
+                File.WriteAllBytes(drvPath, Encoding.ASCII.GetBytes("host-driver-binary"));
+                File.WriteAllBytes(uiaPath, Encoding.ASCII.GetBytes("host-uia-binary"));
+                var iniPath = Path.Combine(dir, CuaLinkConfig.ConfigFileName);
+                TestUtil.Assert(HostCliOptions.TryParse(new[] { "init", "-c", iniPath }, dir, out var initOpts, out _), "init parse");
+                TestUtil.Assert(HostConfigManager.TryLoadOrInit(initOpts, forceSave: true, null, out var initCfg, out _, out var initErr), "init failed: " + initErr);
+                var expectedDrvHash = SafeFileOps.ComputeFileSha256Hex(drvPath);
+                var expectedUiaHash = SafeFileOps.ComputeFileSha256Hex(uiaPath);
+                TestUtil.Assert(initCfg.ExpectedDriverSha256 == expectedDrvHash && initCfg.ExpectedDriverUiaSha256 == expectedUiaHash, "init must populate driver hashes");
+
+                var reloaded = CuaLinkConfig.Load(iniPath);
+                TestUtil.Assert(reloaded.ExpectedDriverSha256 == expectedDrvHash && reloaded.ExpectedDriverUiaSha256 == expectedUiaHash, "driver hashes persisted in cualink.ini");
+
+                // Bootstrap session config rotates ephemeral tokens without mutating baseConfig (including partial override cases: SEC-05)
+                var sessionCfg = HostConfigManager.CreateBootstrapSessionConfig(initCfg);
+                TestUtil.Assert(CuaLinkConfig.IsValidToken(sessionCfg.Token) && CuaLinkConfig.IsValidToken(sessionCfg.TunnelToken), "ephemeral tokens valid");
+                TestUtil.Assert(sessionCfg.Token != initCfg.Token && sessionCfg.TunnelToken != initCfg.TunnelToken && sessionCfg.Token != sessionCfg.TunnelToken,
+                    "ephemeral tokens must be distinct from persistent tokens and each other");
+                TestUtil.Assert(sessionCfg.HostCertSha256 == initCfg.HostCertSha256 && sessionCfg.TunnelPort == initCfg.TunnelPort, "non-secret fields preserved");
+
+                var keepMcpOnly = HostConfigManager.CreateBootstrapSessionConfig(initCfg, keepToken: true, keepTunnelToken: false);
+                TestUtil.Assert(keepMcpOnly.Token == initCfg.Token && keepMcpOnly.TunnelToken != initCfg.TunnelToken && keepMcpOnly.TunnelToken != initCfg.Token,
+                    "Partial override (keepToken) must still rotate TunnelToken to an ephemeral value");
+
+                var keepTunnelOnly = HostConfigManager.CreateBootstrapSessionConfig(initCfg, keepToken: false, keepTunnelToken: true);
+                TestUtil.Assert(keepTunnelOnly.TunnelToken == initCfg.TunnelToken && keepTunnelOnly.Token != initCfg.Token && keepTunnelOnly.Token != initCfg.TunnelToken,
+                    "Partial override (keepTunnelToken) must still rotate Token to an ephemeral value");
             }
             finally
             {
